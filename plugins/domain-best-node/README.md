@@ -3,7 +3,7 @@
 GUI.for.SingBox 插件：按**完整域名**为每个站点自动挑选对该域名最优的境外出站节点，并缓存结果。
 
 - 插件 id：`domain-best-node`
-- 版本：`v1.0.1`
+- 版本：`v1.0.2`
 - 类型：`File`
 - 入口文件：[plugin-domain-best-node.js](plugin-domain-best-node.js)
 - 适用：GUI.for.SingBox（内置 sing-box 1.14.x 验证）
@@ -162,6 +162,7 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
 
 | 键 | 默认 | 说明 |
 |---|---|---|
+| `AutoStartup` | `true` | 跟随 GUI 自动启动：开启后每次启动 GUI 自动进入运行状态；关闭后需右键插件手动「启动」 |
 | `MetricType` | `Latency` | `Latency` 延迟 / `Quality` 下载质量。切换后断开全部连接；另一指标的缓存保留，切回时可直接复用 |
 | `CacheTTL` | `60` | 域名缓存时间（分钟） |
 | `LatencyConcurrency` | `8` | 延迟测试并发数 |
@@ -230,7 +231,7 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
 
 插件卡片「运行」打开面板：
 
-- **运行状态**：监控/注入状态、最优类型、TTL、规则集服务端口、测速端口、缓存数、队列。
+- **运行状态**：监控/注入状态、跟随启动开关、最优类型、TTL、规则集服务端口、测速端口、缓存数、队列。
 - **域名缓存**（表格带独立内层滚动条）：
   - 域名、状态（生效中/已过期/计算中/失败/已失效）、类型（延迟/质量）、最优节点、原出站、命中规则、更新时间、过期时间、是否已生效。
   - 「详情」展示：

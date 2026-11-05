@@ -23,6 +23,7 @@
  */
 
 const DAO_DEFAULT_EXCLUDE = ['剩余流量', '距离下次重置', '套餐到期', '(^|\\s)官网：']
+const DAO_PLUGIN_VERSION = 'v1.0.2'
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -112,6 +113,7 @@ export default (Plugin) => {
       ? Plugin.IgnorePinGroups.map((v) => String(v || '')).filter(Boolean)
       : []
     return {
+      autoStartup: Plugin.AutoStartup !== false,
       metric,
       ttlMs: toNumber(Plugin.CacheTTL, 60, 1, 1440) * 60 * 1000,
       latencyConcurrency: toNumber(Plugin.LatencyConcurrency, 8, 1, 32),
@@ -1209,6 +1211,40 @@ export default (Plugin) => {
   const hasRuntimeMapping = () =>
     Object.keys(runtime.slots).length > 0 && runtime.testPorts.length > 0
 
+  /** 客户端退出时可能用内存中的旧元数据回写 plugins.yaml，这里自愈缺失的配置项与版本号 */
+  const ensurePluginMetadata = async () => {
+    try {
+      const store = Plugins.usePluginsStore?.()
+      const list = store?.plugins
+      if (!Array.isArray(list)) return
+      const raw = list.find((item) => item && item.id === Plugin.id)
+      if (!raw) return
+      const configuration = Array.isArray(raw.configuration) ? raw.configuration : []
+      const hasAutoStartup = configuration.some((item) => item && item.key === 'AutoStartup')
+      if (hasAutoStartup && raw.version === DAO_PLUGIN_VERSION) return
+      const next = Plugins.deepClone(raw)
+      if (!hasAutoStartup) {
+        next.configuration = [
+          {
+            id: 'ID_dbn_autostart',
+            title: '跟随 GUI 自动启动',
+            description: '开启后每次启动 GUI 时自动开始域名监控；关闭后需要右键插件手动「启动」。',
+            key: 'AutoStartup',
+            component: 'Switch',
+            value: true,
+            options: [],
+          },
+          ...configuration,
+        ]
+      }
+      next.version = DAO_PLUGIN_VERSION
+      await store.editPlugin(Plugin.id, next)
+      log('info', '已自动补充插件配置项/版本信息')
+    } catch (error) {
+      console.warn(`[${Plugin.name}]`, '补充插件元数据失败', error)
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // 内核配置注入
   // ---------------------------------------------------------------------------
@@ -1560,6 +1596,7 @@ export default (Plugin) => {
           </template>
           <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:10px;">
             <div><div style="opacity:.6">监控</div><b>{{ paused ? '已停止' : '运行中' }}</b></div>
+            <div><div style="opacity:.6">跟随启动</div><b>{{ autoStartupText }}</b></div>
             <div><div style="opacity:.6">注入状态</div><b>{{ injected ? '已注入' : '未注入' }}</b></div>
             <div><div style="opacity:.6">最优类型</div><b>{{ metricText }}</b></div>
             <div><div style="opacity:.6">缓存 TTL</div><b>{{ ttlText }}</b></div>
@@ -1805,6 +1842,7 @@ export default (Plugin) => {
           clearLogs,
           showDetail,
           paused: computed(() => (tick.value, state.paused)),
+          autoStartupText: computed(() => (tick.value, readConfig().autoStartup ? '开' : '关')),
           injected: computed(() => (tick.value, runtime.injected)),
           coreRunning: computed(() => (tick.value, Plugins.useKernelApiStore().running)),
           metricText: computed(() => (tick.value, METRIC_TEXT[readConfig().metric])),
@@ -2000,7 +2038,12 @@ export default (Plugin) => {
   }
 
   const onReady = async () => {
+    await ensurePluginMetadata()
     await loadState()
+    const settings = readConfig()
+    // 跟随 GUI 自动启动：开启时每次启动都进入运行状态；关闭时保持停止，等待手动启动
+    state.paused = !settings.autoStartup
+    runtime.stopRequested = false
     ensureConnectionsHandler()
     try {
       await ensureServer()
@@ -2009,8 +2052,12 @@ export default (Plugin) => {
     }
     const kernel = Plugins.useKernelApiStore()
     runtime.coreRunning = !!kernel.running
-    if (!state.paused) Plugin.status = 1
-    log('info', '插件已就绪')
+    Plugin.status = state.paused ? 2 : 1
+    log(
+      'info',
+      `插件已就绪（跟随 GUI 自动启动：${settings.autoStartup ? '开' : '关'}，当前${state.paused ? '已停止' : '运行中'}）`,
+    )
+    scheduleSave()
     if (kernel.running) {
       runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
       if (!runtime.injected) {
@@ -2021,6 +2068,7 @@ export default (Plugin) => {
 
   const onEnabled = async () => {
     log('info', '插件已启用')
+    await ensurePluginMetadata()
     await loadState()
     try {
       await ensureServer()
@@ -2111,9 +2159,15 @@ export default (Plugin) => {
 
   const onConfigure = async (config, old) => {
     try {
-      const oldMetric = String(old?.MetricType || 'Latency')
       const newMetric = String(config?.MetricType || 'Latency')
-      if (oldMetric !== newMetric) {
+      if (String(old?.AutoStartup) !== String(config?.AutoStartup)) {
+        log(
+          'info',
+          `跟随 GUI 自动启动已${config?.AutoStartup ? '开启' : '关闭'}，下次启动 GUI 时生效`,
+        )
+        Plugins.message.info('跟随 GUI 自动启动设置已保存，下次启动 GUI 时生效')
+      }
+      if (String(old?.MetricType) !== String(config?.MetricType)) {
         await switchMetric(newMetric === 'Quality' ? 'Quality' : 'Latency')
       }
       if (String(old?.TestPort) !== String(config?.TestPort)) {
