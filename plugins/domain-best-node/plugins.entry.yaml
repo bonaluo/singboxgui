@@ -2,7 +2,7 @@
 # 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
 - id: domain-best-node
   name: 域名最优节点
-  version: v1.0.3
+  version: v1.0.4
   group: Extensions
   description: 按完整域名为每个站点自动挑选最优境外出站节点；支持延迟/下载质量两种指标、按域名缓存、规则集热更新（无需重启内核）、原链路与测速明细调试。
   tags:
@@ -33,7 +33,7 @@
   configuration:
     - id: ID_dbn_autostart
       title: 跟随 GUI 自动启动
-      description: 开启后每次启动 GUI 时自动开始域名监控；默认关闭，需要时右键插件手动「启动」。
+      description: 开启后每次启动 GUI 时自动开始域名监控；默认关闭。停止状态下不注入分流规则，手动「启动」后才注入。
       key: AutoStartup
       component: Switch
       value: false

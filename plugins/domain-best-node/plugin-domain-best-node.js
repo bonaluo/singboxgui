@@ -23,7 +23,7 @@
  */
 
 const DAO_DEFAULT_EXCLUDE = ['剩余流量', '距离下次重置', '套餐到期', '(^|\\s)官网：']
-const DAO_PLUGIN_VERSION = 'v1.0.3'
+const DAO_PLUGIN_VERSION = 'v1.0.4'
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -1220,6 +1220,20 @@ export default (Plugin) => {
   const hasRuntimeMapping = () =>
     Object.keys(runtime.slots).length > 0 && runtime.testPorts.length > 0
 
+  /** 清空运行时注入映射（停止状态使用） */
+  const resetRuntimeMapping = () => {
+    runtime.slots = {}
+    runtime.slotNodes = {}
+    runtime.slotDomains = {}
+    runtime.slotVersion = {}
+    runtime.contentCache = {}
+    runtime.lastWritten = {}
+    runtime.testInboundTags = []
+    runtime.testPorts = []
+    runtime.qualityWorkers = 0
+    runtime.injected = false
+  }
+
   const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
   /**
@@ -1315,7 +1329,7 @@ export default (Plugin) => {
           {
             id: 'ID_dbn_autostart',
             title: '跟随 GUI 自动启动',
-            description: '开启后每次启动 GUI 时自动开始域名监控；关闭后需要右键插件手动「启动」。',
+            description: '开启后每次启动 GUI 时自动开始域名监控；默认关闭。停止状态下不注入分流规则，手动「启动」后才注入。',
             key: 'AutoStartup',
             component: 'Switch',
             value: false,
@@ -1693,8 +1707,11 @@ export default (Plugin) => {
             <div><div style="opacity:.6">缓存域名</div><b>{{ domainCount }}</b></div>
             <div><div style="opacity:.6">队列 / 进行中</div><b>{{ queueText }}</b></div>
           </div>
-          <div v-if="!injected && coreRunning" style="margin:8px;padding:8px;border-radius:6px;background:rgba(255,170,0,.12);color:#d48806;">
-            当前内核尚未注入分流规则，请点击右上角「重启内核」应用。
+          <div v-if="!paused && !injected && coreRunning" style="margin:8px;padding:8px;border-radius:6px;background:rgba(255,170,0,.12);color:#d48806;">
+            监控已启动，但当前内核尚未注入分流规则，请点击右上角「重启内核」应用。
+          </div>
+          <div v-if="paused && coreRunning" style="margin:8px;padding:8px;border-radius:6px;background:rgba(128,128,128,.12);opacity:.8;">
+            插件已停止，当前不应用分流规则。点击「启动」恢复运行（如需注入会提示重启内核）。
           </div>
           <div v-if="serverError" style="margin:8px;color:#d4380d;">规则集服务异常：{{ serverError }}</div>
           <div v-if="injectionError" style="margin:8px;color:#d4380d;">最近一次注入错误：{{ injectionError }}</div>
@@ -1967,12 +1984,43 @@ export default (Plugin) => {
   // ---------------------------------------------------------------------------
 
   const Start = async () => {
+    const kernel = Plugins.useKernelApiStore()
+    if (kernel.running) {
+      if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
+      runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
+      if (!runtime.injected) {
+        const ok = await Plugins.confirm(
+          '启动域名最优节点',
+          '需要重启内核以注入分流规则和测速入口，重启会断开当前所有连接。是否继续？',
+        ).catch(() => false)
+        if (!ok) {
+          log('info', '已取消启动（未重启内核）')
+          return Plugin.status
+        }
+        state.paused = false
+        runtime.stopRequested = false
+        Plugin.status = 1
+        await saveState()
+        try {
+          await kernel.restartCore()
+          log('info', '已启动域名监控，并重启内核注入分流规则')
+          Plugins.message.success('域名最优节点：已启动')
+        } catch (error) {
+          Plugins.message.error(String(error?.message || error))
+        }
+        return 1
+      }
+    }
     state.paused = false
     runtime.stopRequested = false
     rebuildMappings()
     Plugin.status = 1
     await saveState()
-    log('info', '已启动域名监控，缓存映射已恢复')
+    if (!kernel.running) {
+      log('info', '已启动域名监控；内核未运行，将在下次启动内核时注入分流规则')
+    } else {
+      log('info', '已启动域名监控，缓存映射已恢复')
+    }
     Plugins.message.success('域名最优节点：已启动')
     return 1
   }
@@ -1989,8 +2037,27 @@ export default (Plugin) => {
     }
     markPendingStale('监控已停止，等待重新计算')
     clearMappings('停止监控')
-    await saveState()
+    runtime.injected = false
     Plugin.status = 2
+    await saveState()
+
+    const kernel = Plugins.useKernelApiStore()
+    if (kernel.running && (await coreConfigHasInjection())) {
+      const ok = await Plugins.confirm(
+        '停止域名最优节点',
+        '需要重启内核以移除已注入的分流规则和测速入口，重启会断开当前所有连接。是否继续？',
+      ).catch(() => false)
+      if (ok) {
+        try {
+          await kernel.restartCore()
+          log('info', '已停止域名监控，并重启内核移除注入')
+        } catch (error) {
+          log('warn', `重启内核失败：${error?.message || error}`)
+        }
+      } else {
+        log('warn', '未重启内核：注入项将在下次内核启动时移除（当前已停止，不会生效）')
+      }
+    }
     log('info', '已停止域名监控，映射已清空')
     return 2
   }
@@ -2116,9 +2183,11 @@ export default (Plugin) => {
   const onRun = async () => {
     try {
       const kernel = Plugins.useKernelApiStore()
-      if (kernel.running) {
+      if (kernel.running && !state.paused) {
         if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
         runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
+      } else if (state.paused) {
+        runtime.injected = false
       }
       if (runtime.dashboardModal) {
         try {
@@ -2154,10 +2223,14 @@ export default (Plugin) => {
     )
     scheduleSave()
     if (kernel.running) {
-      if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
-      runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
-      if (!runtime.injected) {
-        Plugins.message.info('域名最优节点：需要重启内核后才能注入分流规则', 6000)
+      if (state.paused) {
+        runtime.injected = false
+      } else {
+        if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
+        runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
+        if (!runtime.injected) {
+          Plugins.message.info('域名最优节点：需要重启内核后才能注入分流规则', 6000)
+        }
       }
     }
   }
@@ -2173,11 +2246,13 @@ export default (Plugin) => {
     }
     if (state.paused) {
       Plugins.message.info('域名最优节点：插件已启用，但监控处于停止状态，请右键插件选择「启动」')
+      return
     }
     setTimeout(async () => {
       try {
         const kernel = Plugins.useKernelApiStore()
         if (!kernel.running) return
+        if (await coreConfigHasInjection()) return
         const ok = await Plugins.confirm(
           '域名最优节点',
           '插件已启用，需要重启内核以注入测速入口和分流域名集。是否立即重启？',
@@ -2189,22 +2264,31 @@ export default (Plugin) => {
 
   const onDisabled = async () => {
     log('info', '插件已禁用')
+    state.paused = true
     runtime.stopRequested = true
+    runtime.metricEpoch++
     runtime.queue.length = 0
     clearMappings('插件禁用')
+    runtime.injected = false
     await saveState().catch(() => {})
     const kernel = Plugins.useKernelApiStore()
-    if (kernel.running) {
+    if (kernel.running && (await coreConfigHasInjection())) {
       const ok = await Plugins.confirm(
         '域名最优节点',
         '插件已禁用，需要重启内核以移除分流规则。是否立即重启？',
       ).catch(() => false)
       if (ok) await kernel.restartCore().catch(() => {})
-      else log('warn', '未重启内核：当前内核在下次启动前仍会沿用最后一次加载的域名映射')
+      else log('warn', '未重启内核：注入项将在下次内核启动时移除（当前已停止，不会生效）')
     }
   }
 
   const onBeforeCoreStart = async (config, profile) => {
+    // 只有运行状态下才注入；停止状态返回原配置，内核中不保留任何插件内容
+    if (state.paused) {
+      resetRuntimeMapping()
+      log('info', '插件处于停止状态，本次内核启动不注入分流规则')
+      return config
+    }
     return prepareInjection(config, profile)
   }
 
@@ -2213,30 +2297,36 @@ export default (Plugin) => {
     runtime.injected = false
     runtime.stopRequested = false
     await sleep(500)
-    try {
-      if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
-      runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
-      if (runtime.injected) {
-        runtime.injectedAt = Date.now()
-        log('info', '内核已启动，分流规则已注入')
-      } else if (!state.paused) {
-        log('warn', '内核已启动，但插件运行时映射未初始化或配置中未找到注入项，请重启内核以使插件生效')
+    if (state.paused) {
+      log('info', '内核已启动：插件处于停止状态，未注入分流规则')
+    } else {
+      try {
+        if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
+        runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
+        if (runtime.injected) {
+          runtime.injectedAt = Date.now()
+          log('info', '内核已启动，分流规则已注入')
+        } else {
+          log('warn', '内核已启动，但插件运行时映射未初始化或配置中未找到注入项，请重启内核以使插件生效')
+        }
+      } catch (error) {
+        log('warn', `检查注入状态失败：${error?.message || error}`)
       }
-    } catch (error) {
-      log('warn', `检查注入状态失败：${error?.message || error}`)
     }
     ensureConnectionsHandler()
-    if (!state.paused) Plugin.status = 1
-    const pinnedGroups = findPinnedGroups()
-    if (pinnedGroups.length) {
-      log(
-        'warn',
-        `检测到手动固定的策略组：${pinnedGroups.join('、')}；按当前「手动固定节点判定」配置，这些组下的域名会被跳过。`,
-      )
-      Plugins.message.warn(
-        `检测到策略组被手动固定：${pinnedGroups.join('、')}。如需按域名优化，请把组切回默认项，或把插件配置「手动固定节点判定」改为「仅规则级固定」。`,
-        8000,
-      )
+    if (!state.paused) {
+      Plugin.status = 1
+      const pinnedGroups = findPinnedGroups()
+      if (pinnedGroups.length) {
+        log(
+          'warn',
+          `检测到手动固定的策略组：${pinnedGroups.join('、')}；按当前「手动固定节点判定」配置，这些组下的域名会被跳过。`,
+        )
+        Plugins.message.warn(
+          `检测到策略组被手动固定：${pinnedGroups.join('、')}。如需按域名优化，请把组切回默认项，或把插件配置「手动固定节点判定」改为「仅规则级固定」。`,
+          8000,
+        )
+      }
     }
   }
 
