@@ -23,7 +23,7 @@
  */
 
 const DAO_DEFAULT_EXCLUDE = ['剩余流量', '距离下次重置', '套餐到期', '(^|\\s)官网：']
-const DAO_PLUGIN_VERSION = 'v1.0.5'
+const DAO_PLUGIN_VERSION = 'v1.0.6'
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -233,17 +233,14 @@ export default (Plugin) => {
     return false
   }
 
-  const expandGroup = (tag, proxies, out = new Set(), seen = new Set()) => {
-    if (!tag || seen.has(tag)) return out
-    seen.add(tag)
-    const proxy = proxies[tag]
-    if (!proxy) return out
-    if (Array.isArray(proxy.all)) {
-      for (const member of proxy.all) expandGroup(member, proxies, out, seen)
-    } else if (tag !== 'GLOBAL') {
-      out.add(tag)
+  /** 链路中紧挨最终节点的第一个出站组（最近出站组） */
+  const findNearestGroup = (chains, proxies) => {
+    if (!Array.isArray(chains)) return ''
+    for (let i = 1; i < chains.length; i++) {
+      const proxy = proxies[chains[i]]
+      if (proxy && Array.isArray(proxy.all)) return chains[i]
     }
-    return out
+    return ''
   }
 
   // ---------------------------------------------------------------------------
@@ -348,20 +345,20 @@ export default (Plugin) => {
     return { pinned: false }
   }
 
-  /** 根据记录下来的原链路推导候选节点 */
+  /** 根据记录下来的原链路推导候选节点：最近出站组的直接叶子成员 */
   const deriveCandidates = (scope, proxies) => {
     if (!scope) return []
-    let tags = []
-    if (scope.kind === 'final') {
-      tags = Object.values(proxies)
-        .filter((proxy) => isLeafProxy(proxy) && proxy.name && proxy.name !== 'GLOBAL')
-        .map((proxy) => proxy.name)
-    } else if (scope.outbound) {
-      tags = [...expandGroup(scope.outbound, proxies)]
-    }
-    return [...new Set(tags)].filter(
-      (tag) => tag && runtime.slots[tag] !== undefined && !isExcludedNode(tag),
-    )
+    const groupTag = scope.candidateGroup || findNearestGroup(scope.chains || [], proxies)
+    if (!groupTag) return []
+    const group = proxies[groupTag]
+    if (!group || !Array.isArray(group.all)) return []
+    return [...new Set(group.all)].filter((tag) => {
+      const proxy = proxies[tag]
+      // 只取直接叶子成员，不递归展开子组
+      if (!proxy || Array.isArray(proxy.all)) return false
+      if (isExcludedNode(tag)) return false
+      return runtime.slots[tag] !== undefined
+    })
   }
 
   const isOwnRule = (rule) => String(rule || '').includes(`rule_set=${runtime.prefix}-rs-`)
@@ -398,10 +395,15 @@ export default (Plugin) => {
     const pinned = chainGroupPinned(chains, proxies, readConfig().policy)
     if (pinned.pinned) return { skip: 'pinned-group', pinned }
 
+    // 最近出站组：链表里紧挨最终节点的第一个组
+    const candidateGroup = findNearestGroup(chains, proxies)
+    if (!candidateGroup) return { skip: 'no-group', outbound }
+
     const scope = {
       kind,
       rule,
       outbound,
+      candidateGroup,
       leaf,
       chains: chains.slice(0, 10),
       port: Number(conn?.metadata?.destinationPort) || 443,
@@ -424,6 +426,7 @@ export default (Plugin) => {
     'outbound-not-found': '目标出站在代理列表中不存在',
     'pinned-rule-node': '路由规则直接指定了具体节点',
     'pinned-group': '链路中存在手动固定的策略组',
+    'no-group': '链路中没有可用的出站组',
     'no-candidates': '没有可用候选节点',
     'not-injected': '内核尚未注入分流规则',
   }
@@ -1445,6 +1448,15 @@ export default (Plugin) => {
     const outbounds = config.outbounds || []
     const rules = config.route?.rules || []
     const leafSet = new Set(collectConfigLeaves(config))
+    const outboundMap = {}
+    for (const outbound of outbounds) {
+      if (!outbound || !outbound.tag) continue
+      outboundMap[outbound.tag] = {
+        name: outbound.tag,
+        type: outbound.type,
+        all: Array.isArray(outbound.outbounds) ? outbound.outbounds : undefined,
+      }
+    }
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry || entry.status !== 'active' || !entry.chosen) continue
       if (!leafSet.has(entry.chosen)) {
@@ -1454,6 +1466,29 @@ export default (Plugin) => {
         continue
       }
       const scope = entry.scope || {}
+      const groupTag = scope.candidateGroup || findNearestGroup(scope.chains || [], outboundMap)
+      const candidateGroup = outbounds.find((item) => item.tag === groupTag)
+      if (
+        !candidateGroup ||
+        (candidateGroup.type !== 'selector' && candidateGroup.type !== 'urltest')
+      ) {
+        entry.status = 'invalid'
+        entry.reason = '最近出站组已不存在'
+        dropped.push(domain)
+        continue
+      }
+      if (scope.candidateGroup !== groupTag) scope.candidateGroup = groupTag
+      const members = Array.isArray(candidateGroup.outbounds) ? candidateGroup.outbounds : []
+      const chosenOutbound = outbounds.find((item) => item.tag === entry.chosen)
+      const chosenIsLeaf =
+        chosenOutbound &&
+        !['selector', 'urltest', 'direct', 'block', 'dns'].includes(String(chosenOutbound.type))
+      if (!members.includes(entry.chosen) || !chosenIsLeaf) {
+        entry.status = 'invalid'
+        entry.reason = '选中节点不在最近出站组中'
+        dropped.push(domain)
+        continue
+      }
       if (scope.kind === 'final') {
         if (config.route?.final !== scope.outbound) {
           entry.status = 'invalid'
@@ -1635,6 +1670,9 @@ export default (Plugin) => {
     lines.push(`- 类型：${scope.kind === 'final' ? '默认兜底' : '路由规则'}`)
     lines.push(`- 命中规则：\`${escapeCell(scope.rule || '-')}\``)
     lines.push(`- 目标出站：${scope.outbound || '-'}`)
+    const candidateGroup =
+      scope.candidateGroup || findNearestGroup(scope.chains || [], getProxies())
+    lines.push(`- 候选组（最近出站组）：${candidateGroup || '-'}`)
     lines.push(`- 实际链路：${(scope.chains || []).join(' → ') || '-'}`)
     lines.push(`- 端口/协议：${scope.port || '-'} / ${scope.network || '-'}`)
     lines.push(`- 是否已生效：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '否'}`)
@@ -1735,7 +1773,7 @@ export default (Plugin) => {
           <Table :columns="groupColumns" :data-source="groups" />
           <div style="padding:8px;font-size:12px;opacity:.65;line-height:1.7;">
             <div>固定判定：<b>手动固定</b> = Selector 的当前选择是具体节点且不是默认项，按当前策略会跳过该组下的域名；<b>自动</b> = 指向默认项/子组，会从组内为域名挑最优；<b>自动测速</b> = URLTest 组，由 sing-box 自动选节点。</div>
-            <div>管控域名：插件为该组路由的域名中「已生效 / 已缓存」的数量。插件按域名直接指定节点，<b>不会修改策略组自身的当前选择</b>。</div>
+            <div>管控域名：按「最近出站组（候选组）」统计，显示该组中「已生效 / 已缓存」的域名数量。插件按域名直接指定节点，<b>不会修改策略组自身的当前选择</b>。</div>
           </div>
         </Card>
 
@@ -1795,6 +1833,7 @@ export default (Plugin) => {
           },
           { title: '最优节点', key: 'chosen', minWidth: '180px' },
           { title: '原出站', key: 'outbound', minWidth: '140px' },
+          { title: '候选组', key: 'candidateGroup', minWidth: '140px' },
           { title: '命中规则', key: 'rule', minWidth: '220px' },
           {
             title: '更新时间',
@@ -1837,6 +1876,10 @@ export default (Plugin) => {
             metric: entry.metric,
             chosen: entry.chosen || '-',
             outbound: entry.scope?.outbound || '-',
+            candidateGroup:
+              entry.scope?.candidateGroup ||
+              findNearestGroup(entry.scope?.chains || [], getProxies()) ||
+              '-',
             rule: entry.scope?.rule || '-',
             updatedAt: entry.updatedAt,
             expiresAt: entry.expiresAt,
@@ -1868,7 +1911,11 @@ export default (Plugin) => {
               let cached = 0
               let active = 0
               for (const entry of entries) {
-                if (!entry || entry.scope?.outbound !== proxy.name) continue
+                if (!entry) continue
+                const groupTag =
+                  entry.scope?.candidateGroup ||
+                  findNearestGroup(entry.scope?.chains || [], proxies)
+                if (groupTag !== proxy.name) continue
                 if (entry.status === 'active' || entry.status === 'pending') cached++
                 if (entry.status === 'active') active++
               }
