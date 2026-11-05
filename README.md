@@ -6,7 +6,7 @@
 
 | 插件 | 版本 | 说明 |
 |---|---|---|
-| [domain-best-node](plugins/domain-best-node/README.md) | v1.0.4 | 域名最优节点：按完整域名为每个站点自动选择最优境外出站节点 |
+| [domain-best-node](plugins/domain-best-node/README.md) | v1.0.5 | 域名最优节点：按完整域名为每个站点自动选择最优境外出站节点 |
 
 ## 目录约定
 

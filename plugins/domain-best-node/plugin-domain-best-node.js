@@ -23,7 +23,7 @@
  */
 
 const DAO_DEFAULT_EXCLUDE = ['剩余流量', '距离下次重置', '套餐到期', '(^|\\s)官网：']
-const DAO_PLUGIN_VERSION = 'v1.0.4'
+const DAO_PLUGIN_VERSION = 'v1.0.5'
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -1733,8 +1733,9 @@ export default (Plugin) => {
             <span style="opacity:.6;font-size:12px;">Selector 组参与手动固定判定；URLTest 组由 sing-box 自动测速</span>
           </template>
           <Table :columns="groupColumns" :data-source="groups" />
-          <div style="padding:8px;font-size:12px;opacity:.65;">
-            如果主用 Selector 被标为「手动固定」，该组下的域名都不会被优化。可把该组切回默认项，或把插件配置「手动固定节点判定」改为「仅规则级固定」。
+          <div style="padding:8px;font-size:12px;opacity:.65;line-height:1.7;">
+            <div>固定判定：<b>手动固定</b> = Selector 的当前选择是具体节点且不是默认项，按当前策略会跳过该组下的域名；<b>自动</b> = 指向默认项/子组，会从组内为域名挑最优；<b>自动测速</b> = URLTest 组，由 sing-box 自动选节点。</div>
+            <div>管控域名：插件为该组路由的域名中「已生效 / 已缓存」的数量。插件按域名直接指定节点，<b>不会修改策略组自身的当前选择</b>。</div>
           </div>
         </Card>
 
@@ -1853,6 +1854,7 @@ export default (Plugin) => {
         const groups = computed(() => {
           tick.value
           const proxies = getProxies()
+          const entries = Object.values(state.domains)
           return Object.values(proxies)
             .filter((proxy) => proxy && Array.isArray(proxy.all))
             .map((proxy) => {
@@ -1863,6 +1865,13 @@ export default (Plugin) => {
               const nowProxy = proxies[now]
               const nowIsLeaf = !!nowProxy && !Array.isArray(nowProxy.all)
               const manuallyPinned = isSelector && now !== first && nowIsLeaf
+              let cached = 0
+              let active = 0
+              for (const entry of entries) {
+                if (!entry || entry.scope?.outbound !== proxy.name) continue
+                if (entry.status === 'active' || entry.status === 'pending') cached++
+                if (entry.status === 'active') active++
+              }
               return {
                 id: proxy.name,
                 name: proxy.name,
@@ -1870,6 +1879,7 @@ export default (Plugin) => {
                 now,
                 default: isSelector ? first : '-',
                 state: isSelector ? (manuallyPinned ? '手动固定' : '自动') : '自动测速',
+                managed: cached ? `${active}/${cached}` : '0',
               }
             })
             .sort((a, b) => (a.name > b.name ? 1 : -1))
@@ -1881,16 +1891,24 @@ export default (Plugin) => {
           { title: '当前选择', key: 'now', minWidth: '160px' },
           { title: '默认项', key: 'default', minWidth: '160px' },
           {
-            title: '状态',
+            title: '固定判定',
             key: 'state',
             align: 'center',
             customRender: ({ value }) =>
               h(
                 resolveComponent('Tag'),
-                { color: value === '手动固定' ? 'orange' : value === '自动测速' ? 'blue' : 'green' },
+                {
+                  color:
+                    value === '手动固定'
+                      ? 'orange'
+                      : value === '自动测速'
+                        ? 'blue'
+                        : 'green',
+                },
                 () => value,
               ),
           },
+          { title: '管控域名（生效/缓存）', key: 'managed', align: 'center' },
         ]
 
         const levelColor = (level) => {
