@@ -1,0 +1,171 @@
+# 追加到 GUI 的 data/plugins.yaml 末尾（该文件顶层是数组）。
+# 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
+- id: domain-best-node
+  name: 域名最优节点
+  version: v1.0.0
+  group: Extensions
+  description: 按完整域名为每个站点自动挑选最优境外出站节点；支持延迟/下载质量两种指标、按域名缓存、规则集热更新（无需重启内核）、原链路与测速明细调试。
+  tags:
+    - 功能扩展
+    - 提升体验
+  type: File
+  path: data/plugins/plugin-domain-best-node.js
+  triggers:
+    - on::manual
+    - on::ready
+    - on::before::core::start
+    - on::core::started
+    - on::core::stopped
+  hasUI: true
+  menus:
+    启动: Start
+    停止: Stop
+    清空缓存: ClearCache
+    重新计算全部: RecomputeAll
+    重启内核: RestartCore
+  context:
+    profiles: {}
+    subscriptions: {}
+    rulesets: {}
+    plugins: {}
+    scheduledtasks: {}
+  status: 0
+  configuration:
+    - id: ID_dbn_metric
+      title: 最优节点类型
+      description: 延迟：对目标域名取最小延迟；下载质量：对目标域名真实下载测速取最大吞吐。切换后会清空缓存并断开所有连接。
+      key: MetricType
+      component: Radio
+      value: Latency
+      options:
+        - 延迟,Latency
+        - 下载质量,Quality
+    - id: ID_dbn_ttl
+      title: 缓存时间（分钟）
+      description: 域名最优节点的缓存有效期，默认 60 分钟。
+      key: CacheTTL
+      component: Input
+      value: "60"
+      options: []
+    - id: ID_dbn_latconc
+      title: 延迟测试并发数
+      description: 同时测试的节点数量，默认 8。
+      key: LatencyConcurrency
+      component: Input
+      value: "8"
+      options: []
+    - id: ID_dbn_lattimeout
+      title: 延迟测试超时（毫秒）
+      description: 单个节点延迟测试超时，默认 3000。
+      key: LatencyTimeout
+      component: Input
+      value: "3000"
+      options: []
+    - id: ID_dbn_qworkers
+      title: 质量测试并发数
+      description: 同时下载测速的节点数量，默认 4，范围 1-8。只影响测速并发，修改后无需重启内核。
+      key: QualityWorkers
+      component: Input
+      value: "4"
+      options: []
+    - id: ID_dbn_qsample
+      title: 质量测试采样时长（毫秒）
+      description: 每个节点最多下载多长时间，默认 3000。
+      key: QualitySampleMs
+      component: Input
+      value: "3000"
+      options: []
+    - id: ID_dbn_qmax
+      title: 质量测试最大下载量（KB）
+      description: 单个节点最多下载的数据量，默认 2048KB。
+      key: QualityMaxKB
+      component: Input
+      value: "2048"
+      options: []
+    - id: ID_dbn_qpre
+      title: 质量模式延迟预筛数量
+      description: 先用延迟剔除不可用节点，再只对延迟最快的 N 个做下载测速；0 表示对全部存活节点测速。
+      key: QualityPreFilterMax
+      component: Input
+      value: "0"
+      options: []
+    - id: ID_dbn_testport
+      title: 测速入口起始端口
+      description: 每个可代理节点占用一个本地 127.0.0.1 端口，从该端口开始递增；启动前会探测端口是否空闲。修改后需重启内核。
+      key: TestPort
+      component: Input
+      value: "20124"
+      options: []
+    - id: ID_dbn_serverport
+      title: 规则集服务端口
+      description: 插件本地规则集服务端口，供 sing-box 热加载域名映射。修改后需重启界面/内核。
+      key: ServerPort
+      component: Input
+      value: "20125"
+      options: []
+    - id: ID_dbn_interval
+      title: 规则集刷新间隔（秒）
+      description: sing-box 重新拉取本地规则集的间隔，默认 15 秒。越短新映射生效越快，开销越大。
+      key: RuleSetInterval
+      component: Input
+      value: "15"
+      options: []
+    - id: ID_dbn_pin
+      title: 手动固定节点判定
+      description: 如何处理用户手动固定的节点。
+      key: ManualPinPolicy
+      component: Select
+      value: chain
+      options:
+        - 尊重链路中的节点固定,chain
+        - 仅规则级固定,rule
+        - 任意非默认选择都跳过,strict
+    - id: ID_dbn_ignorepin
+      title: 忽略固定判定的策略组
+      description: 命中这些关键词/正则的策略组即使被手动固定也不跳过。例如与「节点智能切换」插件配合时，可填入 节点选择。
+      key: IgnorePinGroups
+      component: InputList
+      value: []
+      options: []
+    - id: ID_dbn_exclude
+      title: 排除节点关键词/正则
+      description: 命中任意一条的节点不会作为候选，默认排除流量/到期等信息节点。
+      key: ExcludeNodes
+      component: InputList
+      value:
+        - 剩余流量
+        - 距离下次重置
+        - 套餐到期
+        - (^|\s)官网：
+      options: []
+    - id: ID_dbn_udp
+      title: 同时接管 UDP（QUIC）
+      description: 默认只接管 TCP，避免覆盖现有的 QUIC 拦截规则。修改后需重启内核。
+      key: IncludeUDP
+      component: Switch
+      value: false
+      options: []
+    - id: ID_dbn_maxdomains
+      title: 最大缓存域名数
+      description: 超过后按最久未使用清理，默认 2000。
+      key: MaxDomains
+      component: Input
+      value: "2000"
+      options: []
+    - id: ID_dbn_logret
+      title: 调试日志保留条数
+      description: 默认 2000。
+      key: LogRetention
+      component: Input
+      value: "2000"
+      options: []
+    - id: ID_dbn_verbose
+      title: 输出详细控制台日志
+      description: 开启后会在 DevTools 控制台输出更多调试信息。
+      key: VerboseLog
+      component: Switch
+      value: false
+      options: []
+  disabled: false
+  install: false
+  installed: false
