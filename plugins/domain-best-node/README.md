@@ -3,7 +3,7 @@
 GUI.for.SingBox 插件：按**完整域名**为每个站点自动挑选对该域名最优的境外出站节点，并缓存结果。
 
 - 插件 id：`domain-best-node`
-- 版本：`v1.0.2`
+- 版本：`v1.0.3`
 - 类型：`File`
 - 入口文件：[plugin-domain-best-node.js](plugin-domain-best-node.js)
 - 适用：GUI.for.SingBox（内置 sing-box 1.14.x 验证）
@@ -162,7 +162,7 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `AutoStartup` | `true` | 跟随 GUI 自动启动：开启后每次启动 GUI 自动进入运行状态；关闭后需右键插件手动「启动」 |
+| `AutoStartup` | `false` | 跟随 GUI 自动启动：开启后每次启动 GUI 自动进入运行状态；默认关闭。停止状态下不应用域名映射，手动「启动」后从缓存恢复 |
 | `MetricType` | `Latency` | `Latency` 延迟 / `Quality` 下载质量。切换后断开全部连接；另一指标的缓存保留，切回时可直接复用 |
 | `CacheTTL` | `60` | 域名缓存时间（分钟） |
 | `LatencyConcurrency` | `8` | 延迟测试并发数 |
@@ -281,6 +281,10 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
    - 切换期间会取消在途测速、清空队列，并丢弃旧指标的迟到结果，避免结果串指标。
    - 切回原类型时，若原缓存仍在 TTL 内，会立即恢复对应节点映射（不断线重算）。
 
+6. **运行状态与恢复**
+   - 插件热重载、客户端附着到已在运行的内核、或内核由外部启动时，会从 `data/sing-box/config.json` 反向恢复节点槽位与测速端口，不会误报「未注入」。
+   - 停止状态（含 `AutoStartup` 关闭时启动）下规则集为空，不套用历史缓存映射；手动「启动」后会从缓存恢复映射，并在一个规则集刷新间隔内生效。
+
 ---
 
 ## 已知限制
@@ -306,6 +310,7 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
 - 规则集 HTTP ETag 304 正常；状态 → 规则集文件 → HTTP 响应全链路正常。
 - 实际客户端运行：55 个域名进入缓存（51 个生效、4 个因全部节点不可用失败），规则集每 15 秒 304 轮询正常。
 - 分指标切换：延迟 → 质量复用 1 个质量缓存、1 个待计算；切回延迟时 2 个全部复用，未重复测速。
+- 状态恢复：从运行中的 config.json 恢复 52 个节点槽位/测速入口，不误报需要重启内核；停止时规则集为空，启动后从缓存恢复。
 - Clash API `/proxies/{node}/delay?url=https://<域名>/` 用真实域名返回真实延迟。
 
 ---

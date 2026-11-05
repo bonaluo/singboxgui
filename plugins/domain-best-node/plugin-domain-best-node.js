@@ -23,7 +23,7 @@
  */
 
 const DAO_DEFAULT_EXCLUDE = ['剩余流量', '距离下次重置', '套餐到期', '(^|\\s)官网：']
-const DAO_PLUGIN_VERSION = 'v1.0.2'
+const DAO_PLUGIN_VERSION = 'v1.0.3'
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -113,7 +113,7 @@ export default (Plugin) => {
       ? Plugin.IgnorePinGroups.map((v) => String(v || '')).filter(Boolean)
       : []
     return {
-      autoStartup: Plugin.AutoStartup !== false,
+      autoStartup: Plugin.AutoStartup === true,
       metric,
       ttlMs: toNumber(Plugin.CacheTTL, 60, 1, 1440) * 60 * 1000,
       latencyConcurrency: toNumber(Plugin.LatencyConcurrency, 8, 1, 32),
@@ -741,6 +741,9 @@ export default (Plugin) => {
       bumpSlot(slot)
     }
     runtime.contentCache = {}
+    for (const entry of Object.values(state.domains)) {
+      if (entry && entry.chosen) entry.appliedAt = null
+    }
     scheduleRuleSetWrite(slots)
     if (reason) log('info', `已清空域名映射：${reason}`)
   }
@@ -913,11 +916,17 @@ export default (Plugin) => {
   const rebuildMappings = () => {
     const slots = Object.keys(runtime.slotNodes).map(Number)
     for (const slot of slots) runtime.slotDomains[slot] = []
-    for (const [domain, entry] of Object.entries(state.domains)) {
-      if (!entry || entry.status !== 'active' || !entry.chosen) continue
-      const slot = runtime.slots[entry.chosen]
-      if (slot === undefined) continue
-      runtime.slotDomains[slot].push(domain)
+    if (state.paused) {
+      for (const entry of Object.values(state.domains)) {
+        if (entry && entry.chosen) entry.appliedAt = null
+      }
+    } else {
+      for (const [domain, entry] of Object.entries(state.domains)) {
+        if (!entry || entry.status !== 'active' || !entry.chosen) continue
+        const slot = runtime.slots[entry.chosen]
+        if (slot === undefined) continue
+        runtime.slotDomains[slot].push(domain)
+      }
     }
     runtime.contentCache = {}
     for (const slot of slots) bumpSlot(slot)
@@ -1211,6 +1220,84 @@ export default (Plugin) => {
   const hasRuntimeMapping = () =>
     Object.keys(runtime.slots).length > 0 && runtime.testPorts.length > 0
 
+  const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+  /**
+   * 从内核正在使用的 config.json 反向恢复运行时映射。
+   * 适用于以下场景：插件被热重载、客户端附着到已在运行的内核、
+   * 或内核由外部启动，此时 onBeforeCoreStart 没有机会执行。
+   */
+  const reconstructRuntimeFromConfig = async () => {
+    try {
+      if (hasRuntimeMapping()) return true
+      if (!Plugins.APP_TITLE.includes('SingBox')) return false
+      const text = await Plugins.ReadFile('data/sing-box/config.json')
+      const config = JSON.parse(text)
+      if (!config || typeof config !== 'object') return false
+      const rules = Array.isArray(config.route?.rules) ? config.route.rules : []
+      const nodeRules = rules.filter(
+        (rule) =>
+          rule &&
+          rule.action === 'route' &&
+          rule.clash_mode === 'rule' &&
+          Array.isArray(rule.rule_set) &&
+          rule.rule_set.length === 1 &&
+          /-rs-\d+$/.test(String(rule.rule_set[0])) &&
+          rule.outbound,
+      )
+      if (!nodeRules.length) return false
+      const prefix = String(nodeRules[0].rule_set[0]).replace(/-rs-\d+$/, '')
+      if (!prefix) return false
+
+      const slots = {}
+      const slotNodes = {}
+      const ruleRe = new RegExp(`^${escapeRegExp(prefix)}-rs-(\\d+)$`)
+      for (const rule of nodeRules) {
+        const matched = String(rule.rule_set[0]).match(ruleRe)
+        if (!matched) continue
+        const slot = Number(matched[1])
+        slots[rule.outbound] = slot
+        slotNodes[slot] = rule.outbound
+      }
+      const testPorts = []
+      const testInboundTags = []
+      const inboundRe = new RegExp(`^${escapeRegExp(prefix)}-test-in-(\\d+)$`)
+      for (const inbound of config.inbounds || []) {
+        const matched = String(inbound?.tag || '').match(inboundRe)
+        if (!matched) continue
+        const slot = Number(matched[1])
+        const port = Number(inbound.listen_port)
+        if (!port) continue
+        testPorts[slot] = port
+        testInboundTags.push(inbound.tag)
+      }
+      if (!Object.keys(slotNodes).length || !testPorts.filter(Boolean).length) return false
+
+      runtime.prefix = prefix
+      runtime.slots = slots
+      runtime.slotNodes = slotNodes
+      runtime.slotDomains = {}
+      runtime.slotVersion = {}
+      runtime.contentCache = {}
+      runtime.lastWritten = {}
+      runtime.testInboundTags = testInboundTags
+      runtime.testPorts = testPorts
+      runtime.qualityWorkers = readConfig().qualityWorkers
+      rebuildMappings()
+      runtime.injected = true
+      runtime.injectedAt = Date.now()
+      runtime.lastInjectionError = ''
+      log(
+        'info',
+        `已从当前内核配置恢复注入状态：${Object.keys(slotNodes).length} 个节点槽位，${testPorts.filter(Boolean).length} 个测速入口`,
+      )
+      return true
+    } catch (error) {
+      log('warn', `恢复注入状态失败：${error?.message || error}`)
+      return false
+    }
+  }
+
   /** 客户端退出时可能用内存中的旧元数据回写 plugins.yaml，这里自愈缺失的配置项与版本号 */
   const ensurePluginMetadata = async () => {
     try {
@@ -1231,7 +1318,7 @@ export default (Plugin) => {
             description: '开启后每次启动 GUI 时自动开始域名监控；关闭后需要右键插件手动「启动」。',
             key: 'AutoStartup',
             component: 'Switch',
-            value: true,
+            value: false,
             options: [],
           },
           ...configuration,
@@ -1416,6 +1503,7 @@ export default (Plugin) => {
       if (dropped.length) log('warn', `配置变化，已失效 ${dropped.length} 个域名缓存`, dropped.slice(0, 20))
 
       for (const [domain, entry] of Object.entries(state.domains)) {
+        if (state.paused) break
         if (!entry || entry.status !== 'active' || !entry.chosen) continue
         const slot = runtime.slots[entry.chosen]
         if (slot === undefined) continue
@@ -1720,6 +1808,7 @@ export default (Plugin) => {
         const rows = computed(() => {
           tick.value
           const text = keyword.value.trim().toLowerCase()
+          const pausedNow = state.paused
           const list = Object.values(state.domains)
             .filter((entry) => entry && entry.domain && (!text || entry.domain.includes(text)))
             .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
@@ -1733,7 +1822,7 @@ export default (Plugin) => {
             rule: entry.scope?.rule || '-',
             updatedAt: entry.updatedAt,
             expiresAt: entry.expiresAt,
-            applied: !!entry.appliedAt,
+            applied: pausedNow ? '暂停' : entry.appliedAt ? '✅' : '⏳',
           }))
         })
 
@@ -1880,9 +1969,10 @@ export default (Plugin) => {
   const Start = async () => {
     state.paused = false
     runtime.stopRequested = false
+    rebuildMappings()
     Plugin.status = 1
     await saveState()
-    log('info', '已启动域名监控')
+    log('info', '已启动域名监控，缓存映射已恢复')
     Plugins.message.success('域名最优节点：已启动')
     return 1
   }
@@ -2023,8 +2113,13 @@ export default (Plugin) => {
   // 生命周期
   // ---------------------------------------------------------------------------
 
-  const onRun = () => {
+  const onRun = async () => {
     try {
+      const kernel = Plugins.useKernelApiStore()
+      if (kernel.running) {
+        if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
+        runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
+      }
       if (runtime.dashboardModal) {
         try {
           runtime.dashboardModal.destroy()
@@ -2059,6 +2154,7 @@ export default (Plugin) => {
     )
     scheduleSave()
     if (kernel.running) {
+      if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
       runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
       if (!runtime.injected) {
         Plugins.message.info('域名最优节点：需要重启内核后才能注入分流规则', 6000)
@@ -2118,6 +2214,7 @@ export default (Plugin) => {
     runtime.stopRequested = false
     await sleep(500)
     try {
+      if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
       runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
       if (runtime.injected) {
         runtime.injectedAt = Date.now()
