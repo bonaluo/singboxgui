@@ -81,6 +81,7 @@ export default (Plugin) => {
     inflight: new Set(),
     cancelIds: new Set(),
     stopRequested: false,
+    metricEpoch: 0,
 
     skipLoggedAt: {},
     connIds: new Set(),
@@ -869,11 +870,87 @@ export default (Plugin) => {
     if (removeCount > 0) log('info', `缓存域名超过上限，已清理 ${removeCount} 个最久未使用的域名`)
   }
 
+  /** 把当前指标的结果快照成可存入 alt 的对象 */
+  const snapshotResult = (entry) => {
+    if (!entry) return null
+    return {
+      metric: entry.metric,
+      results: entry.results || [],
+      chosen: entry.chosen || null,
+      updatedAt: entry.updatedAt || 0,
+      expiresAt: entry.expiresAt || 0,
+      testUrl: entry.testUrl || '',
+      previous: entry.previous || null,
+    }
+  }
+
+  /** 若另一个指标有新鲜缓存，则交换为主结果，返回是否复用 */
+  const promoteAltForMetric = (entry, metric, now) => {
+    const other = entry?.alt
+    if (!other || other.metric !== metric) return false
+    if (!other.chosen || !(other.expiresAt > now)) return false
+    if (runtime.slots[other.chosen] === undefined) return false
+    const current = snapshotResult(entry)
+    entry.metric = other.metric
+    entry.results = other.results || []
+    entry.chosen = other.chosen
+    entry.updatedAt = other.updatedAt || now
+    entry.expiresAt = other.expiresAt
+    entry.testUrl = other.testUrl || buildTestUrl(entry.domain, entry.scope?.port)
+    entry.previous = other.previous || null
+    entry.alt = current
+    entry.status = 'active'
+    entry.reason = ''
+    entry.retryAt = 0
+    entry.appliedAt = null
+    entry.observedNode = null
+    return true
+  }
+
+  /** 把当前所有 active + chosen 的域名重新写入各节点的槽位 */
+  const rebuildMappings = () => {
+    const slots = Object.keys(runtime.slotNodes).map(Number)
+    for (const slot of slots) runtime.slotDomains[slot] = []
+    for (const [domain, entry] of Object.entries(state.domains)) {
+      if (!entry || entry.status !== 'active' || !entry.chosen) continue
+      const slot = runtime.slots[entry.chosen]
+      if (slot === undefined) continue
+      runtime.slotDomains[slot].push(domain)
+    }
+    runtime.contentCache = {}
+    for (const slot of slots) bumpSlot(slot)
+    scheduleRuleSetWrite(slots)
+  }
+
+  const markPendingStale = (reason) => {
+    for (const entry of Object.values(state.domains)) {
+      if (entry?.status === 'pending') {
+        entry.status = 'stale'
+        entry.expiresAt = 0
+        entry.reason = reason
+      }
+    }
+  }
+
   const computeJob = async (job) => {
     const config = readConfig()
+    const jobEpoch = runtime.metricEpoch
     const domain = job.domain
     const previous = state.domains[domain]
     if (previous && previous.status === 'pending') return
+
+    // 另一种指标已有新鲜缓存：直接复用，避免重复测速（强制重算除外）
+    if (
+      !job.force &&
+      previous &&
+      previous.metric !== config.metric &&
+      promoteAltForMetric(previous, config.metric, Date.now())
+    ) {
+      applyMapping(domain, previous.chosen)
+      log('info', `复用 ${domain} 的${METRIC_TEXT[config.metric]}缓存 → ${previous.chosen}`)
+      scheduleSave()
+      return
+    }
 
     const candidates = (job.candidates || []).filter(
       (tag) => runtime.slots[tag] !== undefined && !isExcludedNode(tag),
@@ -883,6 +960,11 @@ export default (Plugin) => {
       return
     }
 
+    const alt = previous
+      ? previous.metric === config.metric
+        ? previous.alt || null
+        : snapshotResult(previous)
+      : null
     const entry = {
       domain,
       status: 'pending',
@@ -891,22 +973,26 @@ export default (Plugin) => {
       updatedAt: Date.now(),
       expiresAt: 0,
       testUrl: buildTestUrl(domain, job.scope?.port),
-      scope: job.scope || {},
+      scope: job.scope || previous?.scope || {},
       candidates: candidates.slice(),
       results: [],
       chosen: previous?.chosen || null,
+      alt,
       appliedAt: previous?.appliedAt || null,
       observedNode: previous?.observedNode || null,
       hits: previous?.hits || 0,
       lastSeenAt: Date.now(),
-      previous: previous?.results?.length
-        ? {
-            metric: previous.metric,
-            chosen: previous.chosen,
-            updatedAt: previous.updatedAt,
-            results: previous.results,
-          }
-        : previous?.previous || null,
+      previous:
+        previous && previous.metric === config.metric
+          ? previous.results?.length
+            ? {
+                metric: previous.metric,
+                chosen: previous.chosen,
+                updatedAt: previous.updatedAt,
+                results: previous.results,
+              }
+            : previous.previous || null
+          : null,
       retryAt: 0,
       reason: '',
     }
@@ -928,12 +1014,13 @@ export default (Plugin) => {
       log('error', `测试 ${domain} 失败：${error?.message || error}`)
     }
 
-    if (state.paused || readConfig().metric !== config.metric) {
-      entry.status = 'stale'
-      entry.results = results
-      entry.expiresAt = 0
-      entry.reason = '计算期间被停止或切换类型，已丢弃结果'
-      scheduleSave()
+    if (
+      state.paused ||
+      runtime.metricEpoch !== jobEpoch ||
+      readConfig().metric !== config.metric ||
+      state.domains[domain] !== entry
+    ) {
+      log('info', `丢弃 ${domain} 的过期计算结果（状态/类型已变化）`)
       return
     }
 
@@ -1117,6 +1204,10 @@ export default (Plugin) => {
       return runtime.injected
     }
   }
+
+  /** 当前插件实例是否持有可用的槽位/测速端口映射（只有 onBeforeCoreStart 会建立） */
+  const hasRuntimeMapping = () =>
+    Object.keys(runtime.slots).length > 0 && runtime.testPorts.length > 0
 
   // ---------------------------------------------------------------------------
   // 内核配置注入
@@ -1434,6 +1525,23 @@ export default (Plugin) => {
         )
       }
     }
+    if (entry.alt?.results?.length) {
+      lines.push('')
+      lines.push(
+        `### 另一指标缓存（${METRIC_TEXT[entry.alt.metric] || entry.alt.metric}，切回该类型可直接复用）`,
+      )
+      lines.push(`- 选中节点：${entry.alt.chosen || '-'}`)
+      lines.push(
+        `- 缓存时间：${entry.alt.updatedAt ? new Date(entry.alt.updatedAt).toLocaleString() : '-'} → ${entry.alt.expiresAt ? new Date(entry.alt.expiresAt).toLocaleString() : '-'}`,
+      )
+      lines.push('| 节点 | 结果 | 延迟(ms) | 下载(字节) | 耗时(ms) | 速度(KB/s) | 错误 |')
+      lines.push('| --- | --- | --- | --- | --- | --- | --- |')
+      for (const item of entry.alt.results) {
+        lines.push(
+          `| ${escapeCell(item.node)} | ${item.ok ? '✅' : '❌'} | ${item.delay ?? '-'} | ${item.bytes ?? '-'} | ${item.elapsedMs ?? '-'} | ${item.speedKbps ? item.speedKbps.toFixed(1) : '-'} | ${escapeCell(item.error || '')} |`,
+        )
+      }
+    }
     return lines.join('\n')
   }
 
@@ -1473,18 +1581,18 @@ export default (Plugin) => {
             <Button size="small" @click="recomputeAll">重新计算</Button>
             <Button size="small" @click="clearCache">清空缓存</Button>
           </template>
-          <Table :columns="columns" :data-source="rows" />
+          <Table :columns="columns" :data-source="rows" style="max-height:42vh;" />
           <div v-if="!rows.length" style="padding:24px;text-align:center;opacity:.5;">暂无缓存域名</div>
           <div v-if="totalRows > rows.length" style="padding:8px;text-align:center;opacity:.5;">仅显示最近 {{ rows.length }} / {{ totalRows }} 条，请用搜索缩小范围</div>
         </Card>
 
         <Card title="策略组选择">
           <template #extra>
-            <span style="opacity:.6;font-size:12px;">标为「手动固定」的组会被插件跳过</span>
+            <span style="opacity:.6;font-size:12px;">Selector 组参与手动固定判定；URLTest 组由 sing-box 自动测速</span>
           </template>
           <Table :columns="groupColumns" :data-source="groups" />
           <div style="padding:8px;font-size:12px;opacity:.65;">
-            如果主用策略组被标为「手动固定」，该组下的域名都不会被优化。可把该组切回默认项，或把插件配置「手动固定节点判定」改为「仅规则级固定」。
+            如果主用 Selector 被标为「手动固定」，该组下的域名都不会被优化。可把该组切回默认项，或把插件配置「手动固定节点判定」改为「仅规则级固定」。
           </div>
         </Card>
 
@@ -1536,6 +1644,12 @@ export default (Plugin) => {
               return h(resolveComponent('Tag'), { color }, () => statusText(value))
             },
           },
+          {
+            title: '类型',
+            key: 'metric',
+            align: 'center',
+            customRender: ({ value }) => METRIC_TEXT[value] || value || '-',
+          },
           { title: '最优节点', key: 'chosen', minWidth: '180px' },
           { title: '原出站', key: 'outbound', minWidth: '140px' },
           { title: '命中规则', key: 'rule', minWidth: '220px' },
@@ -1576,6 +1690,7 @@ export default (Plugin) => {
             id: entry.domain,
             domain: entry.domain,
             status: entry.status,
+            metric: entry.metric,
             chosen: entry.chosen || '-',
             outbound: entry.scope?.outbound || '-',
             rule: entry.scope?.rule || '-',
@@ -1596,18 +1711,22 @@ export default (Plugin) => {
           tick.value
           const proxies = getProxies()
           return Object.values(proxies)
-            .filter((proxy) => proxy && Array.isArray(proxy.all) && String(proxy.type || '').toLowerCase() === 'selector')
+            .filter((proxy) => proxy && Array.isArray(proxy.all))
             .map((proxy) => {
+              const type = String(proxy.type || '')
+              const isSelector = type.toLowerCase() === 'selector'
               const now = proxy.now || ''
               const first = proxy.all[0] || ''
               const nowProxy = proxies[now]
-              const manuallyPinned = now !== first && !!nowProxy && !Array.isArray(nowProxy.all)
+              const nowIsLeaf = !!nowProxy && !Array.isArray(nowProxy.all)
+              const manuallyPinned = isSelector && now !== first && nowIsLeaf
               return {
                 id: proxy.name,
                 name: proxy.name,
+                type: type || 'Group',
                 now,
-                default: first,
-                state: manuallyPinned ? '手动固定' : '自动',
+                default: isSelector ? first : '-',
+                state: isSelector ? (manuallyPinned ? '手动固定' : '自动') : '自动测速',
               }
             })
             .sort((a, b) => (a.name > b.name ? 1 : -1))
@@ -1615,6 +1734,7 @@ export default (Plugin) => {
 
         const groupColumns = [
           { title: '策略组', key: 'name', minWidth: '160px' },
+          { title: '类型', key: 'type', align: 'center' },
           { title: '当前选择', key: 'now', minWidth: '160px' },
           { title: '默认项', key: 'default', minWidth: '160px' },
           {
@@ -1624,7 +1744,7 @@ export default (Plugin) => {
             customRender: ({ value }) =>
               h(
                 resolveComponent('Tag'),
-                { color: value === '手动固定' ? 'orange' : 'green' },
+                { color: value === '手动固定' ? 'orange' : value === '自动测速' ? 'blue' : 'green' },
                 () => value,
               ),
           },
@@ -1732,12 +1852,14 @@ export default (Plugin) => {
   const Stop = async () => {
     state.paused = true
     runtime.stopRequested = true
+    runtime.metricEpoch++
     runtime.queue.length = 0
     for (const cancelId of runtime.cancelIds) {
       try {
         Plugins.HttpCancel(cancelId)
       } catch {}
     }
+    markPendingStale('监控已停止，等待重新计算')
     clearMappings('停止监控')
     await saveState()
     Plugin.status = 2
@@ -1771,7 +1893,7 @@ export default (Plugin) => {
       if (!Array.isArray(entry.candidates) || !entry.candidates.length) continue
       entry.status = 'stale'
       entry.expiresAt = 0
-      enqueue({ domain, scope: entry.scope, candidates: entry.candidates })
+      enqueue({ domain, scope: entry.scope, candidates: entry.candidates, force: true })
       count++
     }
     log('info', `已加入重算队列：${count} 个域名`)
@@ -1795,13 +1917,67 @@ export default (Plugin) => {
   }
 
   const switchMetric = async (metric) => {
-    log('info', `最优类型切换为「${METRIC_TEXT[metric] || metric}」，清空缓存并断开所有连接`)
+    runtime.metricEpoch++
+    const now = Date.now()
+    let reused = 0
+    let pendingCount = 0
     for (const entry of Object.values(state.domains)) {
-      if (entry.status === 'active') entry.status = 'stale'
+      if (!entry) continue
+      if (entry.metric === metric) {
+        if (entry.status === 'pending') continue
+        if (
+          entry.status === 'active' &&
+          entry.chosen &&
+          now < entry.expiresAt &&
+          runtime.slots[entry.chosen] !== undefined
+        ) {
+          entry.appliedAt = null
+          entry.observedNode = null
+          continue
+        }
+        if (entry.status === 'active') entry.status = 'stale'
+        entry.expiresAt = 0
+        entry.chosen = null
+        entry.reason = '缓存已过期，等待重新计算'
+        entry.appliedAt = null
+        entry.observedNode = null
+        pendingCount++
+        continue
+      }
+      // 优先复用另一种指标留下的缓存（例如从「下载质量」切回「延迟」）
+      if (promoteAltForMetric(entry, metric, now)) {
+        reused++
+        continue
+      }
+      const current = snapshotResult(entry)
+      entry.alt = current
+      entry.metric = metric
+      entry.results = []
+      entry.chosen = null
+      entry.updatedAt = now
       entry.expiresAt = 0
+      entry.testUrl = buildTestUrl(entry.domain, entry.scope?.port)
+      entry.previous = null
+      entry.status = 'stale'
+      entry.reason = '已切换最优类型，等待重新计算'
+      entry.retryAt = 0
+      entry.appliedAt = null
+      entry.observedNode = null
+      pendingCount++
     }
-    clearMappings('最优类型切换')
+    // 丢弃旧指标的在途计算
+    runtime.queue.length = 0
+    for (const cancelId of runtime.cancelIds) {
+      try {
+        Plugins.HttpCancel(cancelId)
+      } catch {}
+    }
+    rebuildMappings()
     await closeAllConnections()
+    log(
+      'info',
+      `最优类型切换为「${METRIC_TEXT[metric] || metric}」：复用 ${reused} 个缓存，${pendingCount} 个等待重新计算`,
+    )
     scheduleSave()
   }
 
@@ -1836,7 +2012,7 @@ export default (Plugin) => {
     if (!state.paused) Plugin.status = 1
     log('info', '插件已就绪')
     if (kernel.running) {
-      runtime.injected = await coreConfigHasInjection()
+      runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
       if (!runtime.injected) {
         Plugins.message.info('域名最优节点：需要重启内核后才能注入分流规则', 6000)
       }
@@ -1894,12 +2070,12 @@ export default (Plugin) => {
     runtime.stopRequested = false
     await sleep(500)
     try {
-      runtime.injected = await coreConfigHasInjection()
+      runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
       if (runtime.injected) {
         runtime.injectedAt = Date.now()
         log('info', '内核已启动，分流规则已注入')
       } else if (!state.paused) {
-        log('warn', '内核已启动，但配置中未找到插件注入项，请重启内核以使插件生效')
+        log('warn', '内核已启动，但插件运行时映射未初始化或配置中未找到注入项，请重启内核以使插件生效')
       }
     } catch (error) {
       log('warn', `检查注入状态失败：${error?.message || error}`)
@@ -1923,12 +2099,14 @@ export default (Plugin) => {
     runtime.coreRunning = false
     runtime.injected = false
     runtime.stopRequested = true
+    runtime.metricEpoch++
     runtime.queue.length = 0
     for (const cancelId of runtime.cancelIds) {
       try {
         Plugins.HttpCancel(cancelId)
       } catch {}
     }
+    markPendingStale('内核已停止，等待重新计算')
   }
 
   const onConfigure = async (config, old) => {
