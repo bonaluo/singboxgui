@@ -1,31 +1,65 @@
 /**
- * 域名最优节点（Domain Best Node）
+ * 域名最优节点（Domain Best Node）v2
  *
  * 目标：为每个访问域名自动挑选对该域名最优的境外出站节点，并缓存结果。
  *
- * 工作原理：
+ * 工作原理（v2）：
  *  1. 通过 Clash API 的 /connections 观察新连接，读取 rule / chains / metadata.host，
- *     还原「原链路」：命中的规则、目标出站组、实际节点。
- *  2. 命中直连/拒绝、规则直接指向具体节点、链路中存在手动固定的 Selector 时跳过。
- *  3. 否则在后台异步测试候选节点：
- *       - 延迟模式：/proxies/{node}/delay?url=https://<域名>/
- *       - 质量模式：先用延迟接口剔除不可用节点，再通过每个节点独立的本地测速入口
- *         真实下载目标域名页面，按吞吐排序。
- *  4. 结果写入 data/third/<id>/state.json，并把域名写入对应节点的远程规则集文件；
- *     sing-box 每 N 秒热加载规则集，无需重启内核即可让新映射对「新连接」生效。
- *  5. onBeforeCoreStart 时注入规则集定义、测速入口、测速 selector 和置顶路由规则；
- *     导出配置（共享到手机等）不会经过该钩子，因此不会污染导出。
+ *     还原「原链路」：命中的规则、规则目标出站组（或 route.final）。
+ *  2. 候选范围 = 规则目标出站组的「递归闭包」中的全部叶子节点。
+ *     例如规则指向 🚀 节点选择，则 🎈 自动选择 等子组里的节点也会参与测速。
+ *     如果规则目标本身就是具体节点、直连、拒绝，或链路中有被手动固定的 Selector，则跳过。
+ *  3. 候选节点先做一次中立的 204 健康探测（不是按名字排除），
+ *     信息节点/非代理节点会自然落选；健康探测整体不可用时自动回退为不拦截。
+ *  4. 指标：
+ *       - Latency：Clash API 延迟测试（对目标域名，失败重试一次）
+ *       - Quality：延迟预筛后串行真实下载目标域名，按吞吐排序
+ *       - Balanced：延迟预筛 + 串行下载，按「吞吐/(1+延迟/200)」综合评分
+ *     选中结果带滞回（20% 分数优势）与节点熔断，避免频繁切换。
+ *  5. 每个节点对应一个本地规则集文件 data/third/<id>/rulesets/rs-<slot>.json，
+ *     sing-box 使用 local 规则集并自动热加载（文件变化约 100ms 内生效）。
+ *  6. onBeforeCoreStart 注入：
+ *       - 一个 mixed 测速入口（127.0.0.1，每节点一个 users 用户名）
+ *       - auth_user → 节点 的测速路由
+ *       - local 规则集定义与「域名 → 节点」节点路由
+ *     不再需要插件 HTTP 服务、每节点独立端口或 remote 规则集轮询。
  *
  * 安全兜底：
  *  - 注入过程任何异常都回退原配置，不会导致内核启动失败。
- *  - 规则集服务起不来时，onBeforeCoreStart 跳过注入并记录错误。
- *  - 规则集使用 initial_path 本地文件兜底，服务短暂不可用也不影响内核启动。
+ *  - 规则集文件先写临时文件再原子替换；写入失败则跳过对应规则。
+ *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_DEFAULT_EXCLUDE = ['剩余流量', '距离下次重置', '套餐到期', '(^|\\s)官网：']
-const DAO_PLUGIN_VERSION = 'v1.0.6'
+const DAO_PLUGIN_VERSION = 'v2.0.0'
+const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
+const DAO_MIN_BYTES = 64 * 1024
+const DAO_MAX_RESULTS = 24
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+const DAO_METRIC_TEXT = { Latency: '延迟', Quality: '下载质量', Balanced: '综合评分' }
+const DAO_GROUP_TYPES = new Set(['selector', 'urltest'])
+const DAO_NON_PROXY_TYPES = new Set(['direct', 'block', 'dns'])
+
+const DAO_SKIP_TEXT = {
+  'no-host': '无域名',
+  'ignorable-host': '本地/内网/IP 域名',
+  'direct-or-block': '直连或拒绝节点',
+  'unknown-leaf': '无法识别实际节点',
+  'unknown-rule': '无法解析命中规则',
+  'unknown-outbound': '无法识别目标出站',
+  'outbound-not-found': '目标出站在代理列表中不存在',
+  'pinned-rule-node': '路由规则直接指定了具体节点',
+  'pinned-group': '链路中存在手动固定的策略组',
+  'no-group': '链路中没有可用的出站组',
+  'no-candidates': '没有可用候选节点',
+  'not-injected': '内核尚未注入分流规则',
+  'rule-changed': '规则或候选范围已变化，等待重新计算',
+  'group-missing': '目标出站组已不存在',
+  'health-failed': '所有候选节点健康探测失败',
+  'no-port': '测速入口未就绪',
+  'queue-timeout': '排队超时，等待重新计算',
+}
 
 /** @type {EsmPlugin} */
 export default (Plugin) => {
@@ -33,12 +67,10 @@ export default (Plugin) => {
 
   const BASE_DIR = `data/third/${Plugin.id}`
   const STATE_FILE = `${BASE_DIR}/state.json`
+  const STATE_TMP = `${BASE_DIR}/state.json.tmp`
+  const STATE_BAK = `${BASE_DIR}/state.json.bak`
   const RULESET_DIR = `${BASE_DIR}/rulesets`
   const CACHE_DIR = `data/.cache/${Plugin.id}`
-
-  const GROUP_TYPES = new Set(['selector', 'urltest'])
-  const NON_PROXY_TYPES = new Set(['direct', 'block', 'dns'])
-  const METRIC_TEXT = { Latency: '延迟', Quality: '下载质量' }
 
   // ---------------------------------------------------------------------------
   // 状态
@@ -49,19 +81,28 @@ export default (Plugin) => {
     logs: [],
     archived: [],
     paused: false,
+    // 注入前的路由规则指纹：规则目标变化时用于失效旧映射
+    routeHash: '',
+    // 节点健康：tag -> { ok, status, at }
+    nodeHealth: {},
+    // 节点失败统计：tag -> { fails, lastFailAt, okAt, openUntil }
+    nodeStats: {},
   })
 
   const runtime = {
     loaded: false,
+    loadingPromise: null,
+    stateLoadedFromFile: false,
+    disposed: false,
     saving: false,
     saveTimer: 0,
+    sweepTimer: 0,
+    lastSweepAt: 0,
 
     prefix: 'dao',
     slots: {},
     slotNodes: {},
     slotDomains: {},
-    slotVersion: {},
-    contentCache: {},
     lastWritten: {},
     writeTimer: 0,
     writeDirty: new Set(),
@@ -69,13 +110,11 @@ export default (Plugin) => {
     injected: false,
     injectedAt: 0,
     coreRunning: false,
-    qualityWorkers: 0,
-    testInboundTags: [],
-    testPorts: [],
-
-    serverStarted: false,
-    serverPort: 0,
-    serverError: '',
+    testPort: 0,
+    testInboundTag: '',
+    authPass: '',
+    requireAuth: false,
+    closureCache: {},
 
     queue: [],
     pumpRunning: false,
@@ -84,11 +123,14 @@ export default (Plugin) => {
     stopRequested: false,
     metricEpoch: 0,
 
+    healthInflight: new Set(),
     skipLoggedAt: {},
     connIds: new Set(),
     unregisterConnections: null,
     lastInjectionError: '',
+    lastConnAt: 0,
     dashboardModal: null,
+    statusEpoch: 0,
   }
 
   // ---------------------------------------------------------------------------
@@ -102,13 +144,13 @@ export default (Plugin) => {
   }
 
   const readConfig = () => {
-    const rawMetric = String(Plugin.MetricType || 'Latency')
-    const metric = rawMetric === 'Quality' ? 'Quality' : 'Latency'
+    const rawMetric = String(Plugin.MetricType || 'Balanced')
+    const metric = ['Latency', 'Quality', 'Balanced'].includes(rawMetric) ? rawMetric : 'Balanced'
     const rawPolicy = String(Plugin.ManualPinPolicy || 'chain')
     const policy = ['chain', 'rule', 'strict'].includes(rawPolicy) ? rawPolicy : 'chain'
     const exclude = Array.isArray(Plugin.ExcludeNodes)
       ? Plugin.ExcludeNodes.map((v) => String(v || '')).filter(Boolean)
-      : DAO_DEFAULT_EXCLUDE
+      : []
     const ignorePinGroups = Array.isArray(Plugin.IgnorePinGroups)
       ? Plugin.IgnorePinGroups.map((v) => String(v || '')).filter(Boolean)
       : []
@@ -118,13 +160,10 @@ export default (Plugin) => {
       ttlMs: toNumber(Plugin.CacheTTL, 60, 1, 1440) * 60 * 1000,
       latencyConcurrency: toNumber(Plugin.LatencyConcurrency, 8, 1, 32),
       latencyTimeout: toNumber(Plugin.LatencyTimeout, 3000, 500, 15000),
-      qualityWorkers: toNumber(Plugin.QualityWorkers, 4, 1, 8),
       qualitySampleMs: toNumber(Plugin.QualitySampleMs, 3000, 1000, 15000),
       qualityMaxKB: toNumber(Plugin.QualityMaxKB, 2048, 64, 32768),
-      qualityPreFilterMax: toNumber(Plugin.QualityPreFilterMax, 0, 0, 500),
+      qualityPreFilterMax: toNumber(Plugin.QualityPreFilterMax, 6, 0, 500),
       testPort: toNumber(Plugin.TestPort, 20124, 1024, 65535),
-      serverPort: toNumber(Plugin.ServerPort, 20125, 1024, 65535),
-      ruleSetInterval: toNumber(Plugin.RuleSetInterval, 15, 5, 3600),
       policy,
       exclude,
       ignorePinGroups,
@@ -233,14 +272,58 @@ export default (Plugin) => {
     return false
   }
 
-  /** 链路中紧挨最终节点的第一个出站组（最近出站组） */
-  const findNearestGroup = (chains, proxies) => {
-    if (!Array.isArray(chains)) return ''
-    for (let i = 1; i < chains.length; i++) {
-      const proxy = proxies[chains[i]]
-      if (proxy && Array.isArray(proxy.all)) return chains[i]
+  const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+  // ---------------------------------------------------------------------------
+  // 候选闭包
+  // ---------------------------------------------------------------------------
+
+  /** 递归展开出站组，返回其中全部可代理叶子节点 */
+  const resolveClosure = (groupTag, groups) => {
+    const result = []
+    const seen = new Set()
+    const walk = (tag) => {
+      if (!tag || seen.has(tag)) return
+      seen.add(tag)
+      const proxy = groups[tag]
+      if (!proxy) return
+      if (Array.isArray(proxy.all)) {
+        for (const child of proxy.all) walk(child)
+        return
+      }
+      const type = String(proxy.type || '').toLowerCase()
+      if (DAO_NON_PROXY_TYPES.has(type)) return
+      result.push(tag)
     }
-    return ''
+    walk(groupTag)
+    return [...new Set(result)]
+  }
+
+  const closureCacheKey = (groupTag) => groupTag
+
+  /** 带 30 秒缓存的闭包计算，避免每条连接都递归 */
+  const closureCached = (groupTag, proxies) => {
+    const key = closureCacheKey(groupTag)
+    const now = Date.now()
+    const cached = runtime.closureCache[key]
+    if (cached && now - cached.at < 30000) return cached.tags
+    const tags = resolveClosure(groupTag, proxies)
+    runtime.closureCache[key] = { at: now, tags }
+    return tags
+  }
+
+  const candidateTags = (groupTag, proxies) => {
+    if (!groupTag) return []
+    const group = proxies[groupTag]
+    if (!group || !Array.isArray(group.all)) return []
+    return closureCached(groupTag, proxies).filter(
+      (tag) => runtime.slots[tag] !== undefined && !isExcludedNode(tag),
+    )
+  }
+
+  const scopeFingerprint = (scope, candidates) => {
+    const tags = candidates.slice().sort()
+    return hashString([scope.kind, scope.outbound, scope.rule, ...tags].join('|'))
   }
 
   // ---------------------------------------------------------------------------
@@ -321,133 +404,11 @@ export default (Plugin) => {
   }
 
   // ---------------------------------------------------------------------------
-  // 原链路分析
-  // ---------------------------------------------------------------------------
-
-  const chainGroupPinned = (chains, proxies, policy) => {
-    for (let i = chains.length - 1; i >= 0; i--) {
-      const tag = chains[i]
-      const proxy = proxies[tag]
-      if (!proxy || !Array.isArray(proxy.all)) continue
-      const type = String(proxy.type || '')
-      if (type.toLowerCase() !== 'selector') continue
-      if (isPinIgnoredGroup(tag)) continue
-      const now = proxy.now
-      const nowProxy = proxies[now]
-      const nowIsLeaf = isLeafProxy(nowProxy)
-      const isDefault = Array.isArray(proxy.all) && proxy.all[0] === now
-      if (policy === 'strict') {
-        if (!isDefault) return { pinned: true, group: tag, now }
-      } else if (nowIsLeaf && !isDefault) {
-        return { pinned: true, group: tag, now }
-      }
-    }
-    return { pinned: false }
-  }
-
-  /** 根据记录下来的原链路推导候选节点：最近出站组的直接叶子成员 */
-  const deriveCandidates = (scope, proxies) => {
-    if (!scope) return []
-    const groupTag = scope.candidateGroup || findNearestGroup(scope.chains || [], proxies)
-    if (!groupTag) return []
-    const group = proxies[groupTag]
-    if (!group || !Array.isArray(group.all)) return []
-    return [...new Set(group.all)].filter((tag) => {
-      const proxy = proxies[tag]
-      // 只取直接叶子成员，不递归展开子组
-      if (!proxy || Array.isArray(proxy.all)) return false
-      if (isExcludedNode(tag)) return false
-      return runtime.slots[tag] !== undefined
-    })
-  }
-
-  const isOwnRule = (rule) => String(rule || '').includes(`rule_set=${runtime.prefix}-rs-`)
-
-  const analyzeConnection = (conn) => {
-    const proxies = getProxies()
-    const host = normalizeHost(conn?.metadata?.host)
-    if (!host) return { skip: 'no-host' }
-    if (isIgnorableHost(host)) return { skip: 'ignorable-host' }
-
-    const chains = Array.isArray(conn.chains) ? conn.chains.filter(Boolean) : []
-    const leaf = chains[0] || ''
-    const rule = String(conn.rule || '')
-
-    if (leaf === 'direct' || leaf === 'block') return { skip: 'direct-or-block', leaf }
-    const leafProxy = proxies[leaf]
-    if (!leafProxy) return { skip: 'unknown-leaf', leaf }
-
-    let outbound = ''
-    let kind = 'rule'
-    if (rule === 'final') {
-      kind = 'final'
-      outbound = chains[chains.length - 1] || ''
-    } else {
-      outbound = parseRouteOutbound(rule)
-      if (!outbound) return { skip: 'unknown-rule', rule }
-    }
-    if (!outbound || outbound === 'GLOBAL') return { skip: 'unknown-outbound', outbound }
-
-    const target = proxies[outbound]
-    if (!target) return { skip: 'outbound-not-found', outbound }
-    if (isLeafProxy(target)) return { skip: 'pinned-rule-node', outbound }
-
-    const pinned = chainGroupPinned(chains, proxies, readConfig().policy)
-    if (pinned.pinned) return { skip: 'pinned-group', pinned }
-
-    // 最近出站组：链表里紧挨最终节点的第一个组
-    const candidateGroup = findNearestGroup(chains, proxies)
-    if (!candidateGroup) return { skip: 'no-group', outbound }
-
-    const scope = {
-      kind,
-      rule,
-      outbound,
-      candidateGroup,
-      leaf,
-      chains: chains.slice(0, 10),
-      port: Number(conn?.metadata?.destinationPort) || 443,
-      network: conn?.metadata?.network || 'tcp',
-    }
-    return {
-      domain: host,
-      scope,
-      candidates: deriveCandidates(scope, proxies),
-    }
-  }
-
-  const SKIP_TEXT = {
-    'no-host': '无域名',
-    'ignorable-host': '本地/内网/IP 域名',
-    'direct-or-block': '直连或拒绝节点',
-    'unknown-leaf': '无法识别实际节点',
-    'unknown-rule': '无法解析命中规则',
-    'unknown-outbound': '无法识别目标出站',
-    'outbound-not-found': '目标出站在代理列表中不存在',
-    'pinned-rule-node': '路由规则直接指定了具体节点',
-    'pinned-group': '链路中存在手动固定的策略组',
-    'no-group': '链路中没有可用的出站组',
-    'no-candidates': '没有可用候选节点',
-    'not-injected': '内核尚未注入分流规则',
-  }
-
-  const logSkip = (domain, reason, extra) => {
-    const key = `${domain}|${reason}`
-    const now = Date.now()
-    if (runtime.skipLoggedAt[key] && now - runtime.skipLoggedAt[key] < 10 * 60 * 1000) return
-    runtime.skipLoggedAt[key] = now
-    let text = SKIP_TEXT[reason] || reason
-    if (reason === 'pinned-group' && extra?.pinned) {
-      text += `（${extra.pinned.group} → ${extra.pinned.now}）`
-    }
-    log('debug', `跳过 ${domain}：${text}`, extra)
-  }
-
-  // ---------------------------------------------------------------------------
   // 持久化
   // ---------------------------------------------------------------------------
 
   const scheduleSave = () => {
+    if (runtime.disposed) return
     if (runtime.saveTimer) return
     runtime.saveTimer = setTimeout(() => {
       runtime.saveTimer = 0
@@ -456,6 +417,11 @@ export default (Plugin) => {
   }
 
   const saveState = async () => {
+    // 必须先加载完成，否则新实例（热重载/安装后）会用空状态覆盖磁盘缓存
+    if (!runtime.loaded) {
+      await loadState().catch(() => {})
+      if (!runtime.loaded) return
+    }
     if (runtime.saving) {
       scheduleSave()
       return
@@ -464,14 +430,21 @@ export default (Plugin) => {
     try {
       await Plugins.MakeDir(BASE_DIR).catch(() => {})
       const payload = {
-        version: 1,
+        version: 2,
         savedAt: Date.now(),
         paused: !!state.paused,
+        routeHash: state.routeHash,
         domains: state.domains,
         logs: state.logs,
         archived: state.archived,
+        nodeHealth: state.nodeHealth,
+        nodeStats: state.nodeStats,
       }
-      await Plugins.WriteFile(STATE_FILE, JSON.stringify(payload))
+      await Plugins.WriteFile(STATE_TMP, JSON.stringify(payload))
+      if (await Plugins.FileExists(STATE_FILE)) {
+        await Plugins.MoveFile(STATE_FILE, STATE_BAK).catch(() => {})
+      }
+      await Plugins.MoveFile(STATE_TMP, STATE_FILE)
     } catch (error) {
       console.error(`[${Plugin.name}]`, '保存状态失败', error)
     } finally {
@@ -479,28 +452,285 @@ export default (Plugin) => {
     }
   }
 
+  const migrateEntry = (domain, raw) => {
+    if (!raw || typeof raw !== 'object') return null
+    const entry = {
+      domain,
+      status: raw.status === 'active' ? 'active' : 'stale',
+      metric: raw.metric || 'Latency',
+      createdAt: raw.createdAt || Date.now(),
+      updatedAt: raw.updatedAt || 0,
+      expiresAt: raw.expiresAt || 0,
+      testUrl: raw.testUrl || '',
+      scope: raw.scope && typeof raw.scope === 'object' ? raw.scope : {},
+      candidates: Array.isArray(raw.candidates) ? raw.candidates.slice(0, 200) : [],
+      results: Array.isArray(raw.results) ? raw.results.slice(0, DAO_MAX_RESULTS) : [],
+      chosen: raw.chosen || null,
+      score: Number(raw.score) || null,
+      fingerprint: raw.fingerprint || '',
+      appliedAt: null,
+      observedNode: raw.observedNode || null,
+      hits: raw.hits || 0,
+      lastSeenAt: raw.lastSeenAt || raw.updatedAt || Date.now(),
+      validatedAt: 0,
+      refreshing: false,
+      retryAt: 0,
+      reason: '已从旧版缓存迁移，等待重新计算',
+      failCount: 0,
+    }
+    // v1 的「最近出站组」语义已废弃，迁移后统一按规则目标出站重新计算
+    entry.scope.candidateGroup = entry.scope.outbound || entry.scope.candidateGroup || ''
+    entry.scope.fingerprint = ''
+    entry.fingerprint = ''
+    entry.chosen = null
+    entry.status = 'stale'
+    entry.expiresAt = 0
+    return entry
+  }
+
+  const applyLoadedState = (raw) => {
+    if (!raw || typeof raw !== 'object') return
+    runtime.stateLoadedFromFile = true
+    state.paused = !!raw.paused
+    state.routeHash = typeof raw.routeHash === 'string' ? raw.routeHash : ''
+    const domains = raw.domains && typeof raw.domains === 'object' ? raw.domains : {}
+    if (raw.version === 2) {
+      for (const [domain, entry] of Object.entries(domains)) {
+        if (!entry || typeof entry !== 'object') continue
+        entry.domain = domain
+        if (entry.status === 'pending') entry.status = 'stale'
+        if (entry.status === 'invalid') entry.status = 'stale'
+        entry.appliedAt = null
+        entry.refreshing = false
+        entry.validatedAt = 0
+        if (Array.isArray(entry.results) && entry.results.length > DAO_MAX_RESULTS) {
+          entry.results = entry.results.slice(0, DAO_MAX_RESULTS)
+        }
+        state.domains[domain] = entry
+      }
+      if (raw.nodeHealth && typeof raw.nodeHealth === 'object') {
+        Object.assign(state.nodeHealth, raw.nodeHealth)
+      }
+      if (raw.nodeStats && typeof raw.nodeStats === 'object') {
+        Object.assign(state.nodeStats, raw.nodeStats)
+      }
+    } else {
+      for (const [domain, entry] of Object.entries(domains)) {
+        const migrated = migrateEntry(domain, entry)
+        if (migrated) state.domains[domain] = migrated
+      }
+      if (Object.keys(domains).length) {
+        log('info', `已迁移 ${Object.keys(domains).length} 条旧版缓存，将在下次访问时重新计算`)
+      }
+    }
+    if (Array.isArray(raw.logs)) state.logs.splice(0, state.logs.length, ...raw.logs.slice(0, 2000))
+    if (Array.isArray(raw.archived)) state.archived.splice(0, state.archived.length, ...raw.archived.slice(0, 300))
+  }
+
   const loadState = async () => {
     if (runtime.loaded) return
-    runtime.loaded = true
-    try {
-      if (!(await Plugins.FileExists(STATE_FILE))) return
-      const raw = JSON.parse(await Plugins.ReadFile(STATE_FILE))
-      if (!raw || typeof raw !== 'object') return
-      state.paused = !!raw.paused
-      if (raw.domains && typeof raw.domains === 'object') Object.assign(state.domains, raw.domains)
-      if (Array.isArray(raw.logs)) state.logs.splice(0, state.logs.length, ...raw.logs.slice(0, 2000))
-      if (Array.isArray(raw.archived)) state.archived.splice(0, state.archived.length, ...raw.archived.slice(0, 300))
-      for (const entry of Object.values(state.domains)) {
-        if (entry?.status === 'pending') entry.status = 'stale'
+    if (runtime.loadingPromise) return runtime.loadingPromise
+    runtime.loadingPromise = (async () => {
+      let sawFile = false
+      for (const path of [STATE_FILE, STATE_BAK]) {
+        try {
+          if (!(await Plugins.FileExists(path))) continue
+          sawFile = true
+          const raw = JSON.parse(await Plugins.ReadFile(path))
+          applyLoadedState(raw)
+          if (path === STATE_BAK) log('warn', '主状态文件损坏，已从备份恢复')
+          runtime.loaded = true
+          return
+        } catch (error) {
+          if (path === STATE_FILE) log('warn', `读取状态失败：${error?.message || error}`)
+        }
       }
-    } catch (error) {
-      log('warn', `读取状态失败：${error?.message || error}`)
+      if (sawFile) {
+        // 主文件与备份都无法解析时保持 loaded=false，避免后续保存把原文件覆盖成空状态
+        log('error', '状态文件存在但无法解析，已跳过加载以保护原文件')
+        return
+      }
+      runtime.loaded = true
+    })()
+    try {
+      await runtime.loadingPromise
+    } finally {
+      runtime.loadingPromise = null
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 规则集文件
+  // ---------------------------------------------------------------------------
+
+  const slotFilePath = (slot) => `${RULESET_DIR}/rs-${slot}.json`
+
+  const buildRuleSetContent = (slot) => {
+    const domains = [...new Set(runtime.slotDomains[slot] || [])]
+      .filter((domain) => {
+        const entry = state.domains[domain]
+        if (!entry || !entry.chosen) return false
+        if (entry.status !== 'active' && entry.status !== 'pending') return false
+        return runtime.slots[entry.chosen] === slot
+      })
+      .sort()
+    return JSON.stringify({ version: 1, rules: domains.length ? [{ domain: domains }] : [] })
+  }
+
+  const writeRuleSetFile = async (slot, force) => {
+    const content = buildRuleSetContent(slot)
+    if (!force && runtime.lastWritten[slot] === content) return true
+    const path = slotFilePath(slot)
+    const tmp = `${path}.tmp`
+    try {
+      await Plugins.WriteFile(tmp, content)
+      await Plugins.MoveFile(tmp, path)
+      runtime.lastWritten[slot] = content
+      return true
+    } catch (error) {
+      // 原子替换失败时退回原地写入，保证内核至少能读到完整 JSON
+      try {
+        await Plugins.WriteFile(path, content)
+        runtime.lastWritten[slot] = content
+        return true
+      } catch (inner) {
+        log('warn', `写入规则集 rs-${slot} 失败：${inner?.message || inner || error?.message || error}`)
+        return false
+      }
+    }
+  }
+
+  const writeRuleSetFiles = async (slots, force) => {
+    await Plugins.MakeDir(RULESET_DIR).catch(() => {})
+    for (const slot of slots) {
+      await writeRuleSetFile(slot, force)
+    }
+  }
+
+  const scheduleRuleSetWrite = (slots) => {
+    if (runtime.disposed) return
+    for (const slot of slots) runtime.writeDirty.add(slot)
+    if (runtime.writeTimer) return
+    runtime.writeTimer = setTimeout(async () => {
+      runtime.writeTimer = 0
+      const pending = [...runtime.writeDirty]
+      runtime.writeDirty.clear()
+      await writeRuleSetFiles(pending, false)
+    }, 300)
+  }
+
+  const applyMapping = (domain, node) => {
+    const slot = runtime.slots[node]
+    if (slot === undefined) return false
+    const touched = new Set()
+    for (const key of Object.keys(runtime.slotDomains)) {
+      const list = runtime.slotDomains[key]
+      const index = list.indexOf(domain)
+      if (index !== -1) {
+        list.splice(index, 1)
+        touched.add(Number(key))
+      }
+    }
+    if (!Array.isArray(runtime.slotDomains[slot])) runtime.slotDomains[slot] = []
+    runtime.slotDomains[slot].push(domain)
+    touched.add(slot)
+    scheduleRuleSetWrite([...touched])
+    return true
+  }
+
+  const removeMapping = (domain) => {
+    const touched = []
+    for (const key of Object.keys(runtime.slotDomains)) {
+      const list = runtime.slotDomains[key]
+      const index = list.indexOf(domain)
+      if (index !== -1) {
+        list.splice(index, 1)
+        touched.push(Number(key))
+      }
+    }
+    if (touched.length) scheduleRuleSetWrite(touched)
+  }
+
+  const rebuildMappings = () => {
+    const slots = Object.keys(runtime.slotNodes).map(Number)
+    for (const slot of slots) runtime.slotDomains[slot] = []
+    if (!state.paused) {
+      for (const [domain, entry] of Object.entries(state.domains)) {
+        if (!entry || entry.status !== 'active' || !entry.chosen) continue
+        const slot = runtime.slots[entry.chosen]
+        if (slot === undefined) continue
+        runtime.slotDomains[slot].push(domain)
+      }
+    }
+    if (slots.length) scheduleRuleSetWrite(slots)
+  }
+
+  const clearMappings = async (reason) => {
+    const slots = Object.keys(runtime.slotNodes).map(Number)
+    for (const slot of slots) runtime.slotDomains[slot] = []
+    for (const entry of Object.values(state.domains)) {
+      if (entry && entry.chosen) {
+        entry.appliedAt = null
+        entry.observedNode = null
+      }
+    }
+    if (slots.length) {
+      await writeRuleSetFiles(slots, true)
+    }
+    if (reason) log('info', `已清空域名映射：${reason}`)
   }
 
   // ---------------------------------------------------------------------------
   // 测速
   // ---------------------------------------------------------------------------
+
+  const isNodeOpen = (node) => {
+    const stats = state.nodeStats[node]
+    return !!stats && Number(stats.openUntil) > Date.now()
+  }
+
+  const recordNodeResult = (node, ok) => {
+    const now = Date.now()
+    let stats = state.nodeStats[node]
+    if (!stats) {
+      stats = { fails: 0, lastFailAt: 0, okAt: 0, openUntil: 0 }
+      state.nodeStats[node] = stats
+    }
+    if (ok) {
+      stats.fails = 0
+      stats.okAt = now
+      stats.openUntil = 0
+      return
+    }
+    if (now - (stats.lastFailAt || 0) > 5 * 60 * 1000) stats.fails = 0
+    stats.fails = (stats.fails || 0) + 1
+    stats.lastFailAt = now
+    if (stats.fails >= 3) stats.openUntil = now + 10 * 60 * 1000
+  }
+
+  const runLatencyTests = async (candidates, testUrl, settings) => {
+    const rows = new Array(candidates.length)
+    await Plugins.asyncPool(
+      settings.latencyConcurrency,
+      candidates.map((node, index) => ({ node, index })),
+      async ({ node, index }) => {
+        let result = await delayTest(node, testUrl, settings.latencyTimeout)
+        if (!result.ok && !runtime.stopRequested) {
+          await sleep(200)
+          result = await delayTest(node, testUrl, settings.latencyTimeout)
+        }
+        rows[index] = {
+          node,
+          latencyOk: !!result.ok,
+          delay: result.ok ? result.delay : null,
+          error: result.ok ? '' : result.error,
+          at: Date.now(),
+        }
+        recordNodeResult(node, !!result.ok)
+      },
+    )
+    return rows.filter(Boolean)
+  }
 
   const fileSizeOf = async (path) => {
     try {
@@ -516,69 +746,70 @@ export default (Plugin) => {
     }
   }
 
-  const runLatencyTest = async (candidates, testUrl, config) => {
-    const results = new Array(candidates.length)
-    await Plugins.asyncPool(
-      config.latencyConcurrency,
-      candidates.map((node, index) => ({ node, index })),
-      async ({ node, index }) => {
-        const result = await delayTest(node, testUrl, config.latencyTimeout)
-        results[index] = {
-          node,
-          stage: 'latency',
-          ok: !!result.ok,
-          delay: result.ok ? result.delay : null,
-          error: result.ok ? '' : result.error,
-        }
-        return result
-      },
-    )
-    return results.filter(Boolean)
+  const proxyUrlForSlot = (slot) => {
+    const username = `${runtime.prefix}u${slot}`
+    if (!runtime.requireAuth) return `http://127.0.0.1:${runtime.testPort}`
+    return `http://${encodeURIComponent(username)}:${encodeURIComponent(runtime.authPass)}@127.0.0.1:${runtime.testPort}`
   }
 
-  const downloadOnce = async ({ node, slot, testUrl, config, delay }) => {
-    const port = runtime.testPorts[slot]
-    if (!port) return { node, stage: 'quality', ok: false, error: '未注入测速入口' }
-
+  /**
+   * 通过测速入口下载一次。返回 status / 字节数 / TTFB / 吞吐。
+   * 只有 200/206 且数据量足够才算成功；204 用于健康探测。
+   */
+  const downloadOnce = async ({ node, testUrl, settings, sampleMs, maxKB, expect204 }) => {
+    const slot = runtime.slots[node]
+    if (slot === undefined || !runtime.testPort) {
+      return { ok: false, error: '测速入口未就绪', status: 0, bytes: 0 }
+    }
     const cancelId = `dao-${Plugins.sampleID()}`
     runtime.cancelIds.add(cancelId)
-    const path = `${CACHE_DIR}/quality-${cancelId}.bin`
+    const path = `${CACHE_DIR}/q-${slot}-${cancelId}.bin`
+    const capBytes = Math.max(16, maxKB) * 1024
     const started = Date.now()
     let progressBytes = 0
     let firstByteAt = 0
-    let cancelled = false
+    let cancelled = ''
     let errorText = ''
+    let status = 0
 
     const timer = setTimeout(() => {
-      cancelled = true
+      cancelled = cancelled || 'time'
       try {
         Plugins.HttpCancel(cancelId)
       } catch {}
-    }, config.qualitySampleMs)
+    }, sampleMs)
 
     try {
-      await Plugins.Download(
+      const result = await Plugins.Download(
         testUrl,
         path,
         {
           'User-Agent': DAO_BROWSER_UA,
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'Accept-Encoding': 'identity',
           'Cache-Control': 'no-cache',
-          Range: `bytes=0-${config.qualityMaxKB * 1024 - 1}`,
+          Range: `bytes=0-${capBytes - 1}`,
         },
         (progress) => {
           const value = Number(progress) || 0
           if (value > 0 && !firstByteAt) firstByteAt = Date.now()
           if (value > progressBytes) progressBytes = value
+          if (value > capBytes && !cancelled) {
+            cancelled = 'cap'
+            try {
+              Plugins.HttpCancel(cancelId)
+            } catch {}
+          }
         },
         {
-          Proxy: `http://127.0.0.1:${port}`,
+          Proxy: proxyUrlForSlot(slot),
           Redirect: true,
-          Timeout: Math.ceil(config.qualitySampleMs / 1000) + 10,
+          Timeout: Math.ceil(sampleMs / 1000) + 10,
           CancelId: cancelId,
         },
       )
+      status = Number(result?.status) || 0
     } catch (error) {
       errorText = String(error?.message || error)
     } finally {
@@ -590,229 +821,179 @@ export default (Plugin) => {
     const diskBytes = await fileSizeOf(path)
     await Plugins.RemoveFile(path).catch(() => {})
     const bytes = Math.max(progressBytes, diskBytes)
-    if (bytes <= 0) {
-      return { node, stage: 'quality', ok: false, error: errorText || '未收到数据', delay: delay ?? null, elapsedMs }
+
+    if (expect204) {
+      const ok = status === 204
+      return { ok, status, bytes, elapsedMs, error: ok ? '' : errorText || `HTTP ${status}` }
     }
-    const speedKbps = bytes / 1024 / (elapsedMs / 1000)
+
+    const statusOk = status === 200 || status === 206
+    // 只有我们主动取消（达到采样时长/大小上限）才接受 status=0 的部分数据
+    const transportOk = status === 0 && !!cancelled
+    const ok = bytes >= DAO_MIN_BYTES && (statusOk || transportOk)
     return {
-      node,
-      stage: 'quality',
-      ok: true,
+      ok,
+      status,
       bytes,
       elapsedMs,
       ttfbMs: firstByteAt ? firstByteAt - started : null,
-      speedKbps,
-      delay: delay ?? null,
-      truncated: cancelled,
-      error: cancelled ? '' : errorText,
+      speedKbps: bytes / 1024 / (elapsedMs / 1000),
+      truncated: cancelled === 'cap' || cancelled === 'time',
+      error: ok ? '' : errorText || `HTTP ${status}` || '数据量不足',
     }
   }
 
-  const runQualityTest = async (candidates, testUrl, config) => {
-    // 始终先用延迟接口剔除不可用节点，避免无效节点白白消耗下载时间
-    const latencyResults = await runLatencyTest(candidates, testUrl, config)
-    const delayMap = new Map(latencyResults.map((item) => [item.node, item.delay]))
-    const alive = latencyResults
-      .filter((item) => item.ok)
-      .sort((a, b) => (a.delay || 1e9) - (b.delay || 1e9))
-    if (!alive.length) return []
+  const healthFresh = (node, now) => {
+    const item = state.nodeHealth[node]
+    return !!item && now - Number(item.at || 0) < 10 * 60 * 1000
+  }
 
-    let pool = alive.map((item) => item.node)
-    if (config.qualityPreFilterMax > 0) {
-      pool = alive.slice(0, config.qualityPreFilterMax).map((item) => item.node)
+  /** 中立的 204 健康探测：信息节点/非代理节点通常无法返回 204 */
+  const ensureHealth = async (candidates) => {
+    if (!runtime.testPort) return null
+    const now = Date.now()
+    const pending = candidates.filter(
+      (node) => !healthFresh(node, now) && !runtime.healthInflight.has(node) && !isNodeOpen(node),
+    )
+    if (pending.length) {
+      for (const node of pending) runtime.healthInflight.add(node)
+      const settings = readConfig()
+      await Plugins.asyncPool(
+        Math.min(6, pending.length),
+        pending,
+        async (node) => {
+          try {
+            const result = await downloadOnce({
+              node,
+              testUrl: DAO_HEALTH_URL,
+              settings,
+              sampleMs: 6000,
+              maxKB: 64,
+              expect204: true,
+            })
+            state.nodeHealth[node] = { ok: !!result.ok, status: result.status || 0, at: Date.now() }
+          } catch (error) {
+            state.nodeHealth[node] = { ok: false, status: 0, at: Date.now(), error: String(error?.message || error) }
+          } finally {
+            runtime.healthInflight.delete(node)
+          }
+        },
+      )
+    }
+    const checked = candidates.filter((node) => state.nodeHealth[node])
+    if (!checked.length) return null
+    const okTags = checked.filter((node) => state.nodeHealth[node].ok)
+    if (!okTags.length) return null
+    return new Set(okTags)
+  }
+
+  const scoreOf = (metric, row) => {
+    if (metric === 'Latency') {
+      return row.latencyOk && Number(row.delay) > 0 ? 1e6 - Number(row.delay) : -Infinity
+    }
+    if (row.downloadOk && Number(row.speedKbps) > 0) {
+      const delay = Number(row.delay) || 0
+      if (metric === 'Quality') return Number(row.speedKbps)
+      return Number(row.speedKbps) / (1 + delay / 200)
+    }
+    return -Infinity
+  }
+
+  /** 带滞回的选优：挑战者必须有明显优势才替换当前节点 */
+  const chooseBest = (metric, rows, incumbent) => {
+    const scored = rows
+      .map((row) => ({ row, score: scoreOf(metric, row) }))
+      .filter((item) => Number.isFinite(item.score))
+      .sort((a, b) => b.score - a.score)
+    if (!scored.length) return { best: null, kept: false }
+    const top = scored[0]
+    if (!incumbent) return { best: top.row, kept: false }
+    const current = scored.find((item) => item.row.node === incumbent)
+    if (!current) return { best: top.row, kept: false }
+    if (current === top) return { best: top.row, kept: false }
+
+    if (metric === 'Latency') {
+      const gain = Number(current.row.delay) - Number(top.row.delay)
+      const ratio = gain / Math.max(1, Number(current.row.delay))
+      if (gain >= 10 && ratio >= 0.15) return { best: top.row, kept: false }
+      return { best: current.row, kept: true }
+    }
+    if (top.score >= current.score * 1.2) return { best: top.row, kept: false }
+    return { best: current.row, kept: true }
+  }
+
+  const runQualityTests = async (candidates, latencyRows, testUrl, settings, incumbent) => {
+    const delayMap = new Map(latencyRows.map((row) => [row.node, row.delay]))
+    const alive = latencyRows
+      .filter((row) => row.latencyOk)
+      .sort((a, b) => (a.delay || 1e9) - (b.delay || 1e9))
+      .map((row) => row.node)
+    if (!alive.length) return new Map()
+
+    let pool = alive
+    if (settings.qualityPreFilterMax > 0) {
+      pool = alive.slice(0, settings.qualityPreFilterMax)
+    }
+    const extra = [incumbent, ...pool].filter(
+      (node, index, list) =>
+        node && list.indexOf(node) === index && !pool.includes(node) && runtime.slots[node] !== undefined,
+    )
+    pool = [...pool, ...extra]
+
+    const results = new Map()
+    for (const node of pool) {
+      if (runtime.stopRequested) break
+      const result = await downloadOnce({
+        node,
+        testUrl,
+        settings,
+        sampleMs: settings.qualitySampleMs,
+        maxKB: settings.qualityMaxKB,
+      })
+      results.set(node, {
+        node,
+        downloadOk: !!result.ok,
+        bytes: result.bytes || 0,
+        elapsedMs: result.elapsedMs || 0,
+        ttfbMs: result.ttfbMs ?? null,
+        speedKbps: result.speedKbps || 0,
+        status: result.status || 0,
+        truncated: !!result.truncated,
+        error: result.error || '',
+        at: Date.now(),
+        samples: 1,
+      })
+      recordNodeResult(node, !!result.ok)
     }
 
-    const workers = Math.max(1, Math.min(config.qualityWorkers, pool.length))
-    const chunks = Array.from({ length: workers }, () => [])
-    pool.forEach((node, index) => chunks[index % workers].push(node))
-
-    const results = []
-    await Promise.all(
-      chunks.map(async (nodes) => {
-        for (const node of nodes) {
-          if (runtime.stopRequested) break
-          const result = await downloadOnce({
-            node,
-            slot: runtime.slots[node],
-            testUrl,
-            config,
-            delay: delayMap.get(node) ?? null,
-          })
-          results.push(result)
-        }
-      }),
-    )
     return results
   }
 
-  const chooseBest = (metric, results) => {
-    if (metric === 'Latency') {
-      const ok = results.filter((item) => item.ok && Number(item.delay) > 0).sort((a, b) => a.delay - b.delay)
-      return ok[0] || null
-    }
-    const ok = results
-      .filter((item) => item.ok && item.bytes > 0)
-      .sort(
-        (a, b) =>
-          b.speedKbps - a.speedKbps ||
-          (a.ttfbMs ?? Number.MAX_SAFE_INTEGER) - (b.ttfbMs ?? Number.MAX_SAFE_INTEGER),
-      )
-    return ok[0] || null
-  }
-
-  // ---------------------------------------------------------------------------
-  // 规则集
-  // ---------------------------------------------------------------------------
-
-  const bumpSlot = (slot) => {
-    runtime.slotVersion[slot] = (runtime.slotVersion[slot] || 0) + 1
-  }
-
-  const buildRuleSetContent = (slot) => {
-    const domains = [...new Set(runtime.slotDomains[slot] || [])]
-      .filter((domain) => {
-        const entry = state.domains[domain]
-        if (!entry || !entry.chosen) return false
-        // 重新计算期间（pending）继续沿用上一次的映射，避免短暂回退到原链路
-        return entry.status === 'active' || entry.status === 'pending'
+  const mergeRows = (latencyRows, qualityMap) =>
+    latencyRows
+      .map((row) => {
+        const quality = qualityMap.get(row.node)
+        const merged = {
+          node: row.node,
+          latencyOk: !!row.latencyOk,
+          delay: row.delay,
+          downloadOk: !!quality?.downloadOk,
+          bytes: quality?.bytes || 0,
+          elapsedMs: quality?.elapsedMs || 0,
+          ttfbMs: quality?.ttfbMs ?? null,
+          speedKbps: quality?.speedKbps || 0,
+          status: quality?.status || 0,
+          truncated: !!quality?.truncated,
+          samples: quality?.samples || 0,
+          error: quality?.downloadOk ? '' : quality?.error || row.error || '',
+          at: Date.now(),
+        }
+        merged.ok =
+          row.latencyOk || (quality?.downloadOk && (row.delay === null || Number(row.delay) > 0))
+        merged.score = scoreOf(readConfig().metric, merged)
+        return merged
       })
-      .sort()
-    return JSON.stringify({ version: 2, rules: domains.length ? [{ domain: domains }] : [] })
-  }
-
-  const getSlotContent = (slot) => {
-    const version = runtime.slotVersion[slot] || 0
-    const cached = runtime.contentCache[slot]
-    if (cached && cached.version === version) return cached
-    const content = buildRuleSetContent(slot)
-    const etag = `"dao-rs-${slot}-${version}-${hashString(content)}"`
-    const next = { version, content, etag }
-    runtime.contentCache[slot] = next
-    return next
-  }
-
-  const scheduleRuleSetWrite = (slots) => {
-    for (const slot of slots) runtime.writeDirty.add(slot)
-    if (runtime.writeTimer) return
-    runtime.writeTimer = setTimeout(() => {
-      runtime.writeTimer = 0
-      const pending = [...runtime.writeDirty]
-      runtime.writeDirty.clear()
-      writeRuleSetFiles(pending)
-    }, 800)
-  }
-
-  const writeRuleSetFiles = async (slots) => {
-    try {
-      await Plugins.MakeDir(RULESET_DIR).catch(() => {})
-      for (const slot of slots) {
-        const content = getSlotContent(slot).content
-        if (runtime.lastWritten[slot] === content) continue
-        await Plugins.WriteFile(`${RULESET_DIR}/rs-${slot}.json`, content)
-        runtime.lastWritten[slot] = content
-      }
-    } catch (error) {
-      log('warn', `写入规则集文件失败：${error?.message || error}`)
-    }
-  }
-
-  const applyMapping = (domain, node) => {
-    const slot = runtime.slots[node]
-    if (slot === undefined) return
-    const changed = new Set()
-    for (const key of Object.keys(runtime.slotDomains)) {
-      const index = runtime.slotDomains[key].indexOf(domain)
-      if (index !== -1) {
-        runtime.slotDomains[key].splice(index, 1)
-        changed.add(Number(key))
-      }
-    }
-    if (!runtime.slotDomains[slot]) runtime.slotDomains[slot] = []
-    if (!runtime.slotDomains[slot].includes(domain)) {
-      runtime.slotDomains[slot].push(domain)
-      changed.add(slot)
-    }
-    for (const item of changed) bumpSlot(item)
-    if (!changed.size) bumpSlot(slot)
-    scheduleRuleSetWrite(changed.size ? [...changed] : [slot])
-  }
-
-  const clearMappings = (reason) => {
-    const slots = Object.keys(runtime.slotNodes).map(Number)
-    for (const slot of slots) {
-      runtime.slotDomains[slot] = []
-      bumpSlot(slot)
-    }
-    runtime.contentCache = {}
-    for (const entry of Object.values(state.domains)) {
-      if (entry && entry.chosen) entry.appliedAt = null
-    }
-    scheduleRuleSetWrite(slots)
-    if (reason) log('info', `已清空域名映射：${reason}`)
-  }
-
-  const handleServerRequest = (req, res) => {
-    try {
-      const url = new URL(req.url, 'http://127.0.0.1')
-      const matched = url.pathname.match(/^\/dao\/rs-(\d+)\.json$/)
-      if (!matched) {
-        res.end(404, { 'Content-Type': 'text/plain; charset=utf-8' }, 'Not Found')
-        return
-      }
-      const slot = Number(matched[1])
-      const { content, etag } = getSlotContent(slot)
-      const headers = req.headers || {}
-      const ifNoneMatch = headers['If-None-Match'] || headers['if-none-match'] || ''
-      if (ifNoneMatch === etag) {
-        res.end(304, { ETag: etag }, '')
-        return
-      }
-      res.end(
-        200,
-        {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-          ETag: etag,
-        },
-        content,
-      )
-    } catch (error) {
-      res.end(500, { 'Content-Type': 'text/plain; charset=utf-8' }, String(error?.message || error))
-    }
-  }
-
-  const ensureServer = async () => {
-    try {
-      const running = await Plugins.ListServer().catch(() => [])
-      if (Array.isArray(running) && running.includes(Plugin.id) && runtime.serverPort) {
-        runtime.serverStarted = true
-        return runtime.serverPort
-      }
-      if (Array.isArray(running) && running.includes(Plugin.id)) {
-        await Plugins.StopServer(Plugin.id).catch(() => {})
-      }
-    } catch {}
-
-    const preferred = readConfig().serverPort
-    let lastError = ''
-    for (let offset = 0; offset < 20; offset++) {
-      const port = preferred + offset
-      if (port > 65535) break
-      try {
-        await Plugins.StartServer(`127.0.0.1:${port}`, Plugin.id, handleServerRequest)
-        runtime.serverPort = port
-        runtime.serverStarted = true
-        runtime.serverError = ''
-        log('info', `规则集服务已启动：127.0.0.1:${port}`)
-        return port
-      } catch (error) {
-        lastError = String(error?.message || error)
-      }
-    }
-    runtime.serverStarted = false
-    runtime.serverError = lastError || '无法绑定端口'
-    throw new Error(`规则集服务启动失败：${runtime.serverError}`)
-  }
+      .sort((a, b) => (b.score === -Infinity ? -1e15 : b.score) - (a.score === -Infinity ? -1e15 : a.score))
 
   // ---------------------------------------------------------------------------
   // 计算队列
@@ -820,8 +1001,10 @@ export default (Plugin) => {
 
   const enqueue = (job) => {
     if (!job?.domain) return
+    if (runtime.disposed) return
     if (runtime.inflight.has(job.domain)) return
     if (runtime.queue.some((item) => item.domain === job.domain)) return
+    job.queuedAt = Date.now()
     runtime.queue.push(job)
     pump()
   }
@@ -831,8 +1014,9 @@ export default (Plugin) => {
     runtime.pumpRunning = true
     try {
       while (runtime.queue.length) {
-        if (state.paused) {
+        if (state.paused || runtime.disposed) {
           runtime.queue.length = 0
+          if (!runtime.disposed) resetOrphanRefreshing()
           break
         }
         const job = runtime.queue.shift()
@@ -841,6 +1025,11 @@ export default (Plugin) => {
           await computeJob(job)
         } catch (error) {
           log('error', `计算 ${job.domain} 异常：${error?.message || error}`)
+          const entry = state.domains[job.domain]
+          if (entry) {
+            entry.refreshing = false
+            entry.reason = `计算异常：${error?.message || error}`
+          }
         } finally {
           runtime.inflight.delete(job.domain)
         }
@@ -862,167 +1051,120 @@ export default (Plugin) => {
       .sort((a, b) => (state.domains[a]?.lastSeenAt || 0) - (state.domains[b]?.lastSeenAt || 0))
     const removeCount = domains.length - config.maxDomains
     for (const domain of removable.slice(0, removeCount)) {
-      const entry = state.domains[domain]
-      if (entry?.chosen) {
-        for (const key of Object.keys(runtime.slotDomains)) {
-          const index = runtime.slotDomains[key].indexOf(domain)
-          if (index !== -1) {
-            runtime.slotDomains[key].splice(index, 1)
-            bumpSlot(Number(key))
-            scheduleRuleSetWrite([Number(key)])
-          }
-        }
-      }
+      removeMapping(domain)
       delete state.domains[domain]
     }
     if (removeCount > 0) log('info', `缓存域名超过上限，已清理 ${removeCount} 个最久未使用的域名`)
   }
 
-  /** 把当前指标的结果快照成可存入 alt 的对象 */
-  const snapshotResult = (entry) => {
-    if (!entry) return null
-    return {
-      metric: entry.metric,
-      results: entry.results || [],
-      chosen: entry.chosen || null,
-      updatedAt: entry.updatedAt || 0,
-      expiresAt: entry.expiresAt || 0,
-      testUrl: entry.testUrl || '',
-      previous: entry.previous || null,
-    }
-  }
-
-  /** 若另一个指标有新鲜缓存，则交换为主结果，返回是否复用 */
-  const promoteAltForMetric = (entry, metric, now) => {
-    const other = entry?.alt
-    if (!other || other.metric !== metric) return false
-    if (!other.chosen || !(other.expiresAt > now)) return false
-    if (runtime.slots[other.chosen] === undefined) return false
-    const current = snapshotResult(entry)
-    entry.metric = other.metric
-    entry.results = other.results || []
-    entry.chosen = other.chosen
-    entry.updatedAt = other.updatedAt || now
-    entry.expiresAt = other.expiresAt
-    entry.testUrl = other.testUrl || buildTestUrl(entry.domain, entry.scope?.port)
-    entry.previous = other.previous || null
-    entry.alt = current
-    entry.status = 'active'
-    entry.reason = ''
-    entry.retryAt = 0
-    entry.appliedAt = null
-    entry.observedNode = null
-    return true
-  }
-
-  /** 把当前所有 active + chosen 的域名重新写入各节点的槽位 */
-  const rebuildMappings = () => {
-    const slots = Object.keys(runtime.slotNodes).map(Number)
-    for (const slot of slots) runtime.slotDomains[slot] = []
-    if (state.paused) {
-      for (const entry of Object.values(state.domains)) {
-        if (entry && entry.chosen) entry.appliedAt = null
-      }
-    } else {
-      for (const [domain, entry] of Object.entries(state.domains)) {
-        if (!entry || entry.status !== 'active' || !entry.chosen) continue
-        const slot = runtime.slots[entry.chosen]
-        if (slot === undefined) continue
-        runtime.slotDomains[slot].push(domain)
-      }
-    }
-    runtime.contentCache = {}
-    for (const slot of slots) bumpSlot(slot)
-    scheduleRuleSetWrite(slots)
-  }
-
-  const markPendingStale = (reason) => {
-    for (const entry of Object.values(state.domains)) {
-      if (entry?.status === 'pending') {
-        entry.status = 'stale'
-        entry.expiresAt = 0
-        entry.reason = reason
-      }
-    }
-  }
-
   const computeJob = async (job) => {
-    const config = readConfig()
-    const jobEpoch = runtime.metricEpoch
+    const settings = readConfig()
+    const epoch = runtime.metricEpoch
+    const statusEpoch = runtime.statusEpoch
     const domain = job.domain
     const previous = state.domains[domain]
-    if (previous && previous.status === 'pending') return
+    if (previous && previous.status === 'pending' && previous.refreshing && !job.force) return
 
-    // 另一种指标已有新鲜缓存：直接复用，避免重复测速（强制重算除外）
-    if (
-      !job.force &&
-      previous &&
-      previous.metric !== config.metric &&
-      promoteAltForMetric(previous, config.metric, Date.now())
-    ) {
-      applyMapping(domain, previous.chosen)
-      log('info', `复用 ${domain} 的${METRIC_TEXT[config.metric]}缓存 → ${previous.chosen}`)
+    const scope = job.scope || previous?.scope
+    if (!scope || !scope.outbound) {
+      logSkip(domain, 'unknown-outbound')
+      return
+    }
+
+    const proxies = getProxies()
+    const group = proxies[scope.outbound]
+    if (!group || !Array.isArray(group.all)) {
+      if (previous) {
+        previous.status = 'stale'
+        previous.refreshing = false
+        previous.reason = DAO_SKIP_TEXT['group-missing']
+        removeMapping(domain)
+        scheduleSave()
+      }
+      logSkip(domain, 'group-missing', { outbound: scope.outbound })
+      return
+    }
+
+    const candidates = candidateTags(scope.outbound, proxies)
+    if (!candidates.length) {
+      if (previous) {
+        previous.status = 'stale'
+        previous.refreshing = false
+        previous.reason = DAO_SKIP_TEXT['no-candidates']
+        removeMapping(domain)
+        scheduleSave()
+      }
+      logSkip(domain, 'no-candidates', { outbound: scope.outbound })
+      return
+    }
+
+    const fingerprint = scopeFingerprint(scope, candidates)
+    scope.fingerprint = fingerprint
+    scope.candidateGroup = scope.outbound
+
+    const now = Date.now()
+    let entry = previous && typeof previous === 'object' ? previous : { domain, createdAt: now, hits: 0 }
+    entry.domain = domain
+    entry.metric = settings.metric
+    entry.scope = scope
+    entry.fingerprint = fingerprint
+    entry.candidates = candidates
+    entry.updatedAt = now
+    entry.lastSeenAt = now
+    entry.refreshing = true
+    entry.retryAt = 0
+    if (entry.status !== 'active') entry.status = 'pending'
+    state.domains[domain] = entry
+    // Vue reactive 读取会返回代理对象：后续必须使用代理本身做比较与写入，
+    // 否则新建域名的结果会在“是否仍是当前条目”的比较中被误判为过期而丢弃。
+    entry = state.domains[domain]
+
+    const incumbent = previous?.chosen && runtime.slots[previous.chosen] !== undefined ? previous.chosen : null
+    const testUrl = buildTestUrl(domain, scope.port)
+    entry.testUrl = testUrl
+
+    log(
+      'info',
+      `开始计算 ${domain}（${DAO_METRIC_TEXT[settings.metric] || settings.metric}，${candidates.length} 个候选，出站组 ${scope.outbound}）`,
+    )
+
+    let healthGate = null
+    let healthFallback = false
+    try {
+      healthGate = await ensureHealth(candidates)
+    } catch (error) {
+      log('warn', `健康探测 ${domain} 失败：${error?.message || error}`)
+    }
+
+    let pool = candidates.filter((node) => !isNodeOpen(node))
+    if (!pool.length) pool = candidates.slice()
+    if (healthGate) {
+      const healthy = pool.filter((node) => healthGate.has(node))
+      if (healthy.length) pool = healthy
+      else healthFallback = true
+    } else if (candidates.some((node) => state.nodeHealth[node])) {
+      // 已经探测过，但没有任何节点返回 204：记录并回退为全量候选
+      healthFallback = true
+    }
+
+    if (!pool.length) {
+      if (entry === state.domains[domain]) {
+        entry.refreshing = false
+        entry.status = 'failed'
+        entry.retryAt = Date.now() + 5 * 60 * 1000
+        entry.reason = DAO_SKIP_TEXT['health-failed']
+      }
+      logSkip(domain, 'health-failed')
       scheduleSave()
       return
     }
 
-    const candidates = (job.candidates || []).filter(
-      (tag) => runtime.slots[tag] !== undefined && !isExcludedNode(tag),
-    )
-    if (!candidates.length) {
-      logSkip(domain, 'no-candidates')
-      return
-    }
-
-    const alt = previous
-      ? previous.metric === config.metric
-        ? previous.alt || null
-        : snapshotResult(previous)
-      : null
-    const entry = {
-      domain,
-      status: 'pending',
-      metric: config.metric,
-      createdAt: previous?.createdAt || Date.now(),
-      updatedAt: Date.now(),
-      expiresAt: 0,
-      testUrl: buildTestUrl(domain, job.scope?.port),
-      scope: job.scope || previous?.scope || {},
-      candidates: candidates.slice(),
-      results: [],
-      chosen: previous?.chosen || null,
-      alt,
-      appliedAt: previous?.appliedAt || null,
-      observedNode: previous?.observedNode || null,
-      hits: previous?.hits || 0,
-      lastSeenAt: Date.now(),
-      previous:
-        previous && previous.metric === config.metric
-          ? previous.results?.length
-            ? {
-                metric: previous.metric,
-                chosen: previous.chosen,
-                updatedAt: previous.updatedAt,
-                results: previous.results,
-              }
-            : previous.previous || null
-          : null,
-      retryAt: 0,
-      reason: '',
-    }
-    state.domains[domain] = entry
-
-    log(
-      'info',
-      `开始计算 ${domain}（${METRIC_TEXT[config.metric]}，${candidates.length} 个候选）`,
-    )
-
-    let results = []
+    let latencyRows = []
+    let qualityMap = new Map()
     try {
-      if (config.metric === 'Latency') {
-        results = await runLatencyTest(candidates, entry.testUrl, config)
-      } else {
-        results = await runQualityTest(candidates, entry.testUrl, config)
+      latencyRows = await runLatencyTests(pool, testUrl, settings)
+      if (settings.metric !== 'Latency' && !runtime.stopRequested) {
+        qualityMap = await runQualityTests(pool, latencyRows, testUrl, settings, incumbent)
       }
     } catch (error) {
       log('error', `测试 ${domain} 失败：${error?.message || error}`)
@@ -1030,27 +1172,55 @@ export default (Plugin) => {
 
     if (
       state.paused ||
-      runtime.metricEpoch !== jobEpoch ||
-      readConfig().metric !== config.metric ||
+      runtime.metricEpoch !== epoch ||
+      runtime.statusEpoch !== statusEpoch ||
+      readConfig().metric !== settings.metric ||
       state.domains[domain] !== entry
     ) {
-      log('info', `丢弃 ${domain} 的过期计算结果（状态/类型已变化）`)
+      log('info', `丢弃 ${domain} 的过期计算结果（状态或监控类型已变化）`)
+      if (entry === state.domains[domain]) {
+        entry.refreshing = false
+        if (entry.status === 'pending') {
+          entry.status = 'stale'
+          entry.expiresAt = 0
+          entry.reason = '计算已取消，等待重新计算'
+        }
+      }
       return
     }
 
-    const best = chooseBest(config.metric, results)
-    entry.results = results
+    const rows = mergeRows(latencyRows, qualityMap)
+    let best = chooseBest(settings.metric, rows, incumbent)
+    let reason = ''
+
+    if (!best.best && settings.metric !== 'Latency') {
+      // 下载全部失败时退化为延迟选优，避免域名完全没有映射
+      const fallback = chooseBest('Latency', rows, incumbent)
+      if (fallback.best) {
+        best = fallback
+        reason = '下载测速全部失败，已按延迟选择'
+        log('warn', `计算 ${domain}：下载测速全部失败，按延迟选择 ${best.best.node}`)
+      }
+    }
+
+    entry.results = rows.slice(0, DAO_MAX_RESULTS)
+    if (best.best && !entry.results.some((row) => row.node === best.best.node)) {
+      entry.results.unshift(best.best)
+      if (entry.results.length > DAO_MAX_RESULTS) entry.results.pop()
+    }
     entry.updatedAt = Date.now()
     entry.lastSeenAt = Date.now()
+    entry.refreshing = false
 
-    if (!best) {
+    if (!best.best) {
       if (entry.chosen && runtime.slots[entry.chosen] !== undefined) {
         entry.status = 'active'
-        entry.expiresAt = Date.now() + Math.min(config.ttlMs, 5 * 60 * 1000)
+        entry.expiresAt = Date.now() + Math.min(settings.ttlMs, 5 * 60 * 1000)
         entry.reason = '本次测试失败，沿用上次节点'
         log('warn', `计算 ${domain} 失败：所有节点不可用，沿用 ${entry.chosen}`)
       } else {
         entry.status = 'failed'
+        entry.expiresAt = 0
         entry.retryAt = Date.now() + 5 * 60 * 1000
         entry.reason = '所有候选节点测试失败'
         log('warn', `计算 ${domain} 失败：所有候选节点不可用`)
@@ -1059,27 +1229,124 @@ export default (Plugin) => {
       return
     }
 
-    entry.chosen = best.node
-    entry.status = 'active'
-    entry.expiresAt = Date.now() + config.ttlMs
-    entry.reason = ''
-    if (runtime.slots[best.node] === undefined) {
+    if (runtime.slots[best.best.node] === undefined) {
       entry.status = 'stale'
       entry.expiresAt = 0
       entry.reason = '选中的节点已不在当前配置中'
-      log('warn', `计算完成但节点 ${best.node} 已不存在，丢弃 ${domain} 的结果`)
+      removeMapping(domain)
+      log('warn', `计算完成但节点 ${best.best.node} 已不存在，丢弃 ${domain} 的结果`)
       scheduleSave()
       return
     }
-    applyMapping(domain, best.node)
+
+    entry.chosen = best.best.node
+    entry.score = settings.metric === 'Latency' ? null : Number.isFinite(best.best.score) ? best.best.score : null
+    entry.status = 'active'
+    entry.expiresAt = Date.now() + settings.ttlMs
+    entry.reason =
+      reason ||
+      (best.kept ? '保持当前节点（挑战者优势不足）' : healthFallback ? '健康探测整体失败，已回退为全量候选' : '')
+    entry.failCount = 0
+    applyMapping(domain, entry.chosen)
     evictDomains()
 
     const detail =
-      config.metric === 'Latency'
-        ? `延迟 ${best.delay}ms`
-        : `速度 ${best.speedKbps.toFixed(1)}KB/s，下载 ${best.bytes} 字节`
-    log('info', `计算完成 ${domain} → ${best.node}（${detail}）`)
+      settings.metric === 'Latency'
+        ? `延迟 ${best.best.delay}ms`
+        : `速度 ${Number(best.best.speedKbps || 0).toFixed(1)}KB/s，延迟 ${best.best.delay ?? '-'}ms，评分 ${Number.isFinite(best.best.score) ? Number(best.best.score).toFixed(1) : '-'}`
+    log(
+      'info',
+      `计算完成 ${domain} → ${entry.chosen}（${detail}${best.kept ? '，保持' : ''}${reason ? '，' + reason : ''}）`,
+    )
     scheduleSave()
+  }
+
+  // ---------------------------------------------------------------------------
+  // 原链路分析
+  // ---------------------------------------------------------------------------
+
+  const chainGroupPinned = (chains, proxies, policy, targetIndex) => {
+    if (policy === 'rule') return { pinned: false }
+    const end = policy === 'strict' ? targetIndex : targetIndex - 1
+    for (let i = end; i >= 1; i--) {
+      const tag = chains[i]
+      if (!tag) continue
+      const proxy = proxies[tag]
+      if (!proxy || !Array.isArray(proxy.all)) continue
+      const type = String(proxy.type || '').toLowerCase()
+      if (type !== 'selector') continue
+      if (isPinIgnoredGroup(tag)) continue
+      const now = proxy.now
+      const nowProxy = proxies[now]
+      const nowIsLeaf = isLeafProxy(nowProxy)
+      const isDefault = Array.isArray(proxy.all) && proxy.all[0] === now
+      if (nowIsLeaf && !isDefault) return { pinned: true, group: tag, now }
+    }
+    return { pinned: false }
+  }
+
+  const isOwnRule = (rule) => /rule_set=dao\d*-rs-\d+/.test(String(rule || ''))
+
+  const analyzeConnection = (conn) => {
+    const proxies = getProxies()
+    const host = normalizeHost(conn?.metadata?.host)
+    if (!host) return { skip: 'no-host' }
+    if (isIgnorableHost(host)) return { skip: 'ignorable-host' }
+
+    const chains = Array.isArray(conn.chains) ? conn.chains.filter(Boolean) : []
+    const leaf = chains[0] || ''
+    const rule = String(conn.rule || '')
+
+    if (leaf === 'direct' || leaf === 'block' || leaf === 'dns') return { skip: 'direct-or-block', leaf }
+    const leafProxy = proxies[leaf]
+    if (!leafProxy) return { skip: 'unknown-leaf', leaf }
+
+    let outbound = ''
+    let kind = 'rule'
+    if (rule === 'final') {
+      kind = 'final'
+      outbound = chains[chains.length - 1] || ''
+    } else {
+      outbound = parseRouteOutbound(rule)
+      if (!outbound) return { skip: 'unknown-rule', rule }
+    }
+    if (!outbound || outbound === 'GLOBAL') return { skip: 'unknown-outbound', outbound }
+
+    const target = proxies[outbound]
+    if (!target) return { skip: 'outbound-not-found', outbound }
+    if (isLeafProxy(target)) return { skip: 'pinned-rule-node', outbound }
+
+    const targetIndex = chains.lastIndexOf(outbound)
+    if (targetIndex < 1) return { skip: 'no-group', outbound }
+    const pinned = chainGroupPinned(chains, proxies, readConfig().policy, targetIndex)
+    if (pinned.pinned) return { skip: 'pinned-group', pinned }
+
+    const scope = {
+      kind,
+      rule,
+      outbound,
+      candidateGroup: outbound,
+      leaf,
+      chains: chains.slice(0, 10),
+      port: Number(conn?.metadata?.destinationPort) || 443,
+      network: conn?.metadata?.network || 'tcp',
+    }
+    const candidates = candidateTags(outbound, proxies)
+    if (!candidates.length) return { skip: 'no-candidates', scope }
+    scope.fingerprint = scopeFingerprint(scope, candidates)
+    return { domain: host, scope, candidates }
+  }
+
+  const logSkip = (domain, reason, extra) => {
+    const key = `${domain}|${reason}`
+    const now = Date.now()
+    if (runtime.skipLoggedAt[key] && now - runtime.skipLoggedAt[key] < 10 * 60 * 1000) return
+    runtime.skipLoggedAt[key] = now
+    let text = DAO_SKIP_TEXT[reason] || reason
+    if (reason === 'pinned-group' && extra?.pinned) {
+      text += `（${extra.pinned.group} → ${extra.pinned.now}）`
+    }
+    log('debug', `跳过 ${domain}：${text}`, extra)
   }
 
   // ---------------------------------------------------------------------------
@@ -1087,8 +1354,44 @@ export default (Plugin) => {
   // ---------------------------------------------------------------------------
 
   const isTestInbound = (type) => {
-    if (!type) return false
-    return runtime.testInboundTags.some((tag) => type === tag || type.endsWith('/' + tag))
+    if (!type || !runtime.testInboundTag) return false
+    return type === runtime.testInboundTag || type.endsWith('/' + runtime.testInboundTag)
+  }
+
+  /** 校验缓存条目的规则闭包是否仍然有效；返回 false 时条目已被置为 stale */
+  const entryStillValid = (domain, entry, now) => {
+    if (!entry || entry.status !== 'active' || !entry.chosen) return false
+    if (now - (entry.validatedAt || 0) < 30000) return true
+    const proxies = getProxies()
+    const scope = entry.scope
+    if (!scope?.outbound) return false
+    const group = proxies[scope.outbound]
+    if (!group || !Array.isArray(group.all)) {
+      entry.status = 'stale'
+      entry.reason = DAO_SKIP_TEXT['group-missing']
+      removeMapping(domain)
+      return false
+    }
+    const candidates = candidateTags(scope.outbound, proxies)
+    if (!candidates.length) {
+      entry.status = 'stale'
+      entry.reason = DAO_SKIP_TEXT['no-candidates']
+      removeMapping(domain)
+      return false
+    }
+    const fingerprint = scopeFingerprint(scope, candidates)
+    if (entry.fingerprint && entry.fingerprint !== fingerprint) {
+      entry.status = 'stale'
+      entry.reason = DAO_SKIP_TEXT['rule-changed']
+      removeMapping(domain)
+      log('info', `${domain} 的规则或候选范围已变化，等待重新计算`)
+      return false
+    }
+    entry.fingerprint = fingerprint
+    entry.candidates = candidates
+    entry.scope.candidateGroup = scope.outbound
+    entry.validatedAt = now
+    return true
   }
 
   const handleConnections = (data) => {
@@ -1096,9 +1399,9 @@ export default (Plugin) => {
       if (state.paused || !runtime.injected) return
       const kernel = Plugins.useKernelApiStore()
       if (!kernel.running) return
+      const now = Date.now()
       const config = readConfig()
       const connections = Array.isArray(data?.connections) ? data.connections : []
-      const now = Date.now()
 
       for (const conn of connections) {
         const type = String(conn?.metadata?.type || '')
@@ -1125,20 +1428,30 @@ export default (Plugin) => {
         }
 
         const entry = state.domains[host]
-        if (
-          entry &&
-          entry.status === 'active' &&
-          entry.metric === config.metric &&
-          entry.chosen &&
-          now < entry.expiresAt
-        ) {
+        if (entry) {
           if (isNew) entry.hits = (entry.hits || 0) + 1
           if (now - (entry.lastSeenAt || 0) > 30000) entry.lastSeenAt = now
-          const rule = String(conn.rule || '')
-          if (rule.includes(`rule_set=${runtime.prefix}-rs-`)) {
-            entry.appliedAt = entry.appliedAt || now
-            entry.observedNode = conn.chains?.[0] || entry.observedNode
+        }
+
+        if (entry && entry.status === 'active' && entry.chosen) {
+          const fresh = now < entry.expiresAt
+          if (fresh && entry.metric === config.metric && entryStillValid(host, entry, now)) {
+            if (isOwnRule(conn.rule)) {
+              entry.appliedAt = entry.appliedAt || now
+              entry.observedNode = conn.chains?.[0] || entry.observedNode
+            }
+            continue
           }
+          // 队列被清空（停止/切指标/内核停止）后可能会遗留 refreshing，这里自愈
+          if (entry.refreshing && !hasRefreshJob(host)) entry.refreshing = false
+          if (entry.refreshing || runtime.inflight.has(host)) continue
+          entry.refreshing = true
+          enqueue({
+            domain: host,
+            scope: entry.scope,
+            force: false,
+            reason: fresh ? 'rule-changed' : 'ttl',
+          })
           continue
         }
 
@@ -1147,15 +1460,10 @@ export default (Plugin) => {
         if (runtime.inflight.has(host)) continue
         if (runtime.queue.some((item) => item.domain === host)) continue
 
-        // 连接命中的是插件自己写入的规则：说明旧映射仍在内核里（例如刚切换类型），
-        // 此时无法从连接还原原链路，直接用缓存中记录的原链路来重算。
-        if (entry && isOwnRule(conn.rule)) {
-          const candidates = deriveCandidates(entry.scope, getProxies())
-          if (!candidates.length) {
-            logSkip(host, 'no-candidates', { outbound: entry.scope?.outbound })
-            continue
-          }
-          enqueue({ domain: host, scope: entry.scope, candidates })
+        // 连接命中的是插件自己的规则：用缓存中的原链路重算
+        if (entry && isOwnRule(conn.rule) && entry.scope?.outbound) {
+          entry.refreshing = true
+          enqueue({ domain: host, scope: entry.scope, force: false, reason: 'own-rule' })
           continue
         }
 
@@ -1169,11 +1477,12 @@ export default (Plugin) => {
           })
           continue
         }
-        if (!analysis.candidates.length) {
-          logSkip(host, 'no-candidates', { outbound: analysis.scope?.outbound })
-          continue
-        }
-        enqueue({ domain: host, scope: analysis.scope, candidates: analysis.candidates })
+        enqueue({
+          domain: host,
+          scope: analysis.scope,
+          candidates: analysis.candidates,
+          force: false,
+        })
       }
     } catch (error) {
       console.warn(`[${Plugin.name}]`, '处理连接事件失败', error)
@@ -1208,145 +1517,76 @@ export default (Plugin) => {
     return result
   }
 
-  /** 通过读取内核实际使用的 config.json 判断插件是否已注入 */
-  const coreConfigHasInjection = async () => {
-    try {
-      if (!Plugins.APP_TITLE.includes('SingBox')) return runtime.injected
-      const text = await Plugins.ReadFile('data/sing-box/config.json')
-      return /"[^"]*-test-in-0"/.test(text)
-    } catch {
-      return runtime.injected
+  // ---------------------------------------------------------------------------
+  // 周期清理
+  // ---------------------------------------------------------------------------
+
+  const sweep = async () => {
+    if (state.paused || !runtime.loaded) return
+    const now = Date.now()
+    if (now - runtime.lastSweepAt < 55000) return
+    runtime.lastSweepAt = now
+    const settings = readConfig()
+
+    let queued = 0
+    const refreshList = []
+    for (const [domain, entry] of Object.entries(state.domains)) {
+      if (!entry) continue
+      if (entry.refreshing && !hasRefreshJob(domain)) entry.refreshing = false
+      if (entry.status === 'pending') {
+        if (now - (entry.updatedAt || 0) > 10 * 60 * 1000) {
+          entry.status = 'stale'
+          entry.refreshing = false
+          entry.reason = '计算超时，等待重新计算'
+        }
+        continue
+      }
+      if (entry.status === 'active' && entry.chosen) {
+        if (now < entry.expiresAt && entry.metric === settings.metric) continue
+        if (entry.refreshing || runtime.inflight.has(domain)) continue
+        if (runtime.queue.some((item) => item.domain === domain)) continue
+        refreshList.push({ domain, entry, force: false, reason: 'sweep' })
+        continue
+      }
+      if (entry.status === 'failed' && (entry.retryAt || 0) <= now && entry.scope?.outbound) {
+        if (entry.refreshing || runtime.inflight.has(domain)) continue
+        refreshList.push({ domain, entry, force: true, reason: 'retry' })
+      }
     }
+    // 控制每次周期加入的刷新数量，避免大量域名同时到期把队列撑爆
+    refreshList.sort((a, b) => (a.entry.expiresAt || 0) - (b.entry.expiresAt || 0))
+    for (const item of refreshList.slice(0, 8)) {
+      item.entry.refreshing = true
+      enqueue({ domain: item.domain, scope: item.entry.scope, force: item.force, reason: item.reason })
+      queued++
+    }
+    if (queued) log('debug', `周期检查：已加入重算队列 ${queued} 个域名`)
+
+    // 节点健康/熔断记录只保留当前配置内节点
+    const proxies = getProxies()
+    for (const tag of Object.keys(state.nodeHealth)) {
+      if (!proxies[tag] && now - Number(state.nodeHealth[tag]?.at || 0) > 24 * 60 * 60 * 1000) {
+        delete state.nodeHealth[tag]
+      }
+    }
+    for (const tag of Object.keys(state.nodeStats)) {
+      if (!proxies[tag] && now - Number(state.nodeStats[tag]?.lastFailAt || 0) > 24 * 60 * 60 * 1000) {
+        delete state.nodeStats[tag]
+      }
+    }
+    if (Math.random() < 0.1) scheduleSave()
   }
 
-  /** 当前插件实例是否持有可用的槽位/测速端口映射（只有 onBeforeCoreStart 会建立） */
-  const hasRuntimeMapping = () =>
-    Object.keys(runtime.slots).length > 0 && runtime.testPorts.length > 0
-
-  /** 清空运行时注入映射（停止状态使用） */
-  const resetRuntimeMapping = () => {
-    runtime.slots = {}
-    runtime.slotNodes = {}
-    runtime.slotDomains = {}
-    runtime.slotVersion = {}
-    runtime.contentCache = {}
-    runtime.lastWritten = {}
-    runtime.testInboundTags = []
-    runtime.testPorts = []
-    runtime.qualityWorkers = 0
-    runtime.injected = false
+  const startSweepTimer = () => {
+    if (runtime.sweepTimer) return
+    runtime.sweepTimer = setInterval(() => {
+      sweep().catch(() => {})
+    }, 60000)
   }
 
-  const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-
-  /**
-   * 从内核正在使用的 config.json 反向恢复运行时映射。
-   * 适用于以下场景：插件被热重载、客户端附着到已在运行的内核、
-   * 或内核由外部启动，此时 onBeforeCoreStart 没有机会执行。
-   */
-  const reconstructRuntimeFromConfig = async () => {
-    try {
-      if (hasRuntimeMapping()) return true
-      if (!Plugins.APP_TITLE.includes('SingBox')) return false
-      const text = await Plugins.ReadFile('data/sing-box/config.json')
-      const config = JSON.parse(text)
-      if (!config || typeof config !== 'object') return false
-      const rules = Array.isArray(config.route?.rules) ? config.route.rules : []
-      const nodeRules = rules.filter(
-        (rule) =>
-          rule &&
-          rule.action === 'route' &&
-          rule.clash_mode === 'rule' &&
-          Array.isArray(rule.rule_set) &&
-          rule.rule_set.length === 1 &&
-          /-rs-\d+$/.test(String(rule.rule_set[0])) &&
-          rule.outbound,
-      )
-      if (!nodeRules.length) return false
-      const prefix = String(nodeRules[0].rule_set[0]).replace(/-rs-\d+$/, '')
-      if (!prefix) return false
-
-      const slots = {}
-      const slotNodes = {}
-      const ruleRe = new RegExp(`^${escapeRegExp(prefix)}-rs-(\\d+)$`)
-      for (const rule of nodeRules) {
-        const matched = String(rule.rule_set[0]).match(ruleRe)
-        if (!matched) continue
-        const slot = Number(matched[1])
-        slots[rule.outbound] = slot
-        slotNodes[slot] = rule.outbound
-      }
-      const testPorts = []
-      const testInboundTags = []
-      const inboundRe = new RegExp(`^${escapeRegExp(prefix)}-test-in-(\\d+)$`)
-      for (const inbound of config.inbounds || []) {
-        const matched = String(inbound?.tag || '').match(inboundRe)
-        if (!matched) continue
-        const slot = Number(matched[1])
-        const port = Number(inbound.listen_port)
-        if (!port) continue
-        testPorts[slot] = port
-        testInboundTags.push(inbound.tag)
-      }
-      if (!Object.keys(slotNodes).length || !testPorts.filter(Boolean).length) return false
-
-      runtime.prefix = prefix
-      runtime.slots = slots
-      runtime.slotNodes = slotNodes
-      runtime.slotDomains = {}
-      runtime.slotVersion = {}
-      runtime.contentCache = {}
-      runtime.lastWritten = {}
-      runtime.testInboundTags = testInboundTags
-      runtime.testPorts = testPorts
-      runtime.qualityWorkers = readConfig().qualityWorkers
-      rebuildMappings()
-      runtime.injected = true
-      runtime.injectedAt = Date.now()
-      runtime.lastInjectionError = ''
-      log(
-        'info',
-        `已从当前内核配置恢复注入状态：${Object.keys(slotNodes).length} 个节点槽位，${testPorts.filter(Boolean).length} 个测速入口`,
-      )
-      return true
-    } catch (error) {
-      log('warn', `恢复注入状态失败：${error?.message || error}`)
-      return false
-    }
-  }
-
-  /** 客户端退出时可能用内存中的旧元数据回写 plugins.yaml，这里自愈缺失的配置项与版本号 */
-  const ensurePluginMetadata = async () => {
-    try {
-      const store = Plugins.usePluginsStore?.()
-      const list = store?.plugins
-      if (!Array.isArray(list)) return
-      const raw = list.find((item) => item && item.id === Plugin.id)
-      if (!raw) return
-      const configuration = Array.isArray(raw.configuration) ? raw.configuration : []
-      const hasAutoStartup = configuration.some((item) => item && item.key === 'AutoStartup')
-      if (hasAutoStartup && raw.version === DAO_PLUGIN_VERSION) return
-      const next = Plugins.deepClone(raw)
-      if (!hasAutoStartup) {
-        next.configuration = [
-          {
-            id: 'ID_dbn_autostart',
-            title: '跟随 GUI 自动启动',
-            description: '开启后每次启动 GUI 时自动开始域名监控；默认关闭。停止状态下不注入分流规则，手动「启动」后才注入。',
-            key: 'AutoStartup',
-            component: 'Switch',
-            value: false,
-            options: [],
-          },
-          ...configuration,
-        ]
-      }
-      next.version = DAO_PLUGIN_VERSION
-      await store.editPlugin(Plugin.id, next)
-      log('info', '已自动补充插件配置项/版本信息')
-    } catch (error) {
-      console.warn(`[${Plugin.name}]`, '补充插件元数据失败', error)
-    }
+  const stopSweepTimer = () => {
+    if (runtime.sweepTimer) clearInterval(runtime.sweepTimer)
+    runtime.sweepTimer = 0
   }
 
   // ---------------------------------------------------------------------------
@@ -1358,21 +1598,23 @@ export default (Plugin) => {
       .filter((outbound) => {
         if (!outbound || !outbound.tag) return false
         const type = String(outbound.type || '')
-        if (GROUP_TYPES.has(type) || NON_PROXY_TYPES.has(type)) return false
-        if (String(outbound.tag).startsWith(`${runtime.prefix}-test-`)) return false
+        if (DAO_GROUP_TYPES.has(type) || DAO_NON_PROXY_TYPES.has(type)) return false
+        if (String(outbound.tag).startsWith(`${runtime.prefix}-test`)) return false
         if (isExcludedNode(String(outbound.tag))) return false
         return true
       })
       .map((outbound) => outbound.tag)
 
-  const ensureDirectHttpClient = (config) => {
-    if (!Array.isArray(config.http_clients)) config.http_clients = []
-    const direct = config.http_clients.find((client) => client && client.tag && !client.detour)
-    if (direct) return direct.tag
-    let tag = `${runtime.prefix}-direct`
-    while (config.http_clients.some((client) => client.tag === tag)) tag += 'x'
-    config.http_clients.push({ tag })
-    return tag
+  const buildConfigGroupMap = (config) => {
+    const map = {}
+    for (const outbound of config.outbounds || []) {
+      if (!outbound || !outbound.tag) continue
+      map[outbound.tag] = {
+        type: outbound.type,
+        all: Array.isArray(outbound.outbounds) ? outbound.outbounds : null,
+      }
+    }
+    return map
   }
 
   const collectUsedPorts = (config) => {
@@ -1384,16 +1626,7 @@ export default (Plugin) => {
     const controller = String(config.experimental?.clash_api?.external_controller || '')
     const matched = controller.match(/:(\d+)$/)
     if (matched) used.add(Number(matched[1]))
-    if (runtime.serverPort) used.add(runtime.serverPort)
     return used
-  }
-
-  const pickPort = (start, used) => {
-    let port = start
-    while (port <= 65535 && used.has(port)) port++
-    if (port > 65535) port = 40000 + Math.floor(Math.random() * 10000)
-    used.add(port)
-    return port
   }
 
   let probeCounter = 0
@@ -1414,7 +1647,7 @@ export default (Plugin) => {
 
   const pickFreePort = async (start, used) => {
     let port = start
-    for (let attempt = 0; attempt < 300; attempt++) {
+    for (let attempt = 0; attempt < 200; attempt++) {
       if (port > 65535) port = 40000
       if (!used.has(port) && (await isPortFree(port))) {
         used.add(port)
@@ -1432,9 +1665,7 @@ export default (Plugin) => {
     let prefix = 'dao'
     let index = 0
     const hasConflict = () =>
-      [...tags, ...ruleSetTags, ...inboundTags].some(
-        (tag) => tag && String(tag).startsWith(prefix),
-      )
+      [...tags, ...ruleSetTags, ...inboundTags].some((tag) => tag && String(tag).startsWith(prefix))
     while (hasConflict()) {
       index++
       prefix = `dao${index}`
@@ -1443,75 +1674,126 @@ export default (Plugin) => {
     return prefix
   }
 
+  const invalidateEntry = (domain, entry, reason) => {
+    entry.status = 'stale'
+    entry.chosen = null
+    entry.expiresAt = 0
+    entry.refreshing = false
+    entry.reason = reason
+    removeMapping(domain)
+  }
+
+  /** 该域名是否仍有在途或排队中的计算任务 */
+  const hasRefreshJob = (domain) =>
+    runtime.inflight.has(domain) || runtime.queue.some((job) => job.domain === domain)
+
+  /** 队列被清空后，复位那些已无对应任务的 refreshing 标记 */
+  const resetOrphanRefreshing = () => {
+    for (const [domain, entry] of Object.entries(state.domains)) {
+      if (entry?.refreshing && !hasRefreshJob(domain)) entry.refreshing = false
+    }
+  }
+
+  /** 注入前校验缓存条目：节点存在、规则目标存在、闭包含选中节点、指纹一致 */
   const validateCachedEntries = (config) => {
     const dropped = []
-    const outbounds = config.outbounds || []
-    const rules = config.route?.rules || []
-    const leafSet = new Set(collectConfigLeaves(config))
-    const outboundMap = {}
-    for (const outbound of outbounds) {
-      if (!outbound || !outbound.tag) continue
-      outboundMap[outbound.tag] = {
-        name: outbound.tag,
-        type: outbound.type,
-        all: Array.isArray(outbound.outbounds) ? outbound.outbounds : undefined,
-      }
-    }
+    const leaves = new Set(collectConfigLeaves(config))
+    const groups = buildConfigGroupMap(config)
+    const metric = readConfig().metric
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry || entry.status !== 'active' || !entry.chosen) continue
-      if (!leafSet.has(entry.chosen)) {
-        entry.status = 'invalid'
-        entry.reason = '节点已不存在'
+      if (entry.metric !== metric) {
+        invalidateEntry(domain, entry, '最优类型已变化，等待重新计算')
+        dropped.push(domain)
+        continue
+      }
+      if (!leaves.has(entry.chosen)) {
+        invalidateEntry(domain, entry, '节点已不存在')
         dropped.push(domain)
         continue
       }
       const scope = entry.scope || {}
-      const groupTag = scope.candidateGroup || findNearestGroup(scope.chains || [], outboundMap)
-      const candidateGroup = outbounds.find((item) => item.tag === groupTag)
-      if (
-        !candidateGroup ||
-        (candidateGroup.type !== 'selector' && candidateGroup.type !== 'urltest')
-      ) {
-        entry.status = 'invalid'
-        entry.reason = '最近出站组已不存在'
+      if (scope.kind === 'final' && config.route?.final !== scope.outbound) {
+        invalidateEntry(domain, entry, '兜底出站已变化')
         dropped.push(domain)
         continue
       }
-      if (scope.candidateGroup !== groupTag) scope.candidateGroup = groupTag
-      const members = Array.isArray(candidateGroup.outbounds) ? candidateGroup.outbounds : []
-      const chosenOutbound = outbounds.find((item) => item.tag === entry.chosen)
-      const chosenIsLeaf =
-        chosenOutbound &&
-        !['selector', 'urltest', 'direct', 'block', 'dns'].includes(String(chosenOutbound.type))
-      if (!members.includes(entry.chosen) || !chosenIsLeaf) {
-        entry.status = 'invalid'
-        entry.reason = '选中节点不在最近出站组中'
+      const group = groups[scope.outbound]
+      if (!group || !group.all) {
+        invalidateEntry(domain, entry, '规则目标出站已不存在')
         dropped.push(domain)
         continue
       }
-      if (scope.kind === 'final') {
-        if (config.route?.final !== scope.outbound) {
-          entry.status = 'invalid'
-          entry.reason = '兜底出站已变化'
-          dropped.push(domain)
-        }
-        continue
-      }
-      const outbound = outbounds.find((item) => item.tag === scope.outbound)
-      if (!outbound || (outbound.type !== 'selector' && outbound.type !== 'urltest')) {
-        entry.status = 'invalid'
-        entry.reason = '出站组已不存在或已变为具体节点'
+      const candidates = resolveClosure(scope.outbound, groups).filter(
+        (tag) => leaves.has(tag) && !isExcludedNode(tag),
+      )
+      if (!candidates.includes(entry.chosen)) {
+        invalidateEntry(domain, entry, '选中节点不在规则目标的候选闭包中')
         dropped.push(domain)
         continue
       }
-      const referenced = rules.some((rule) => rule.outbound === scope.outbound)
-      if (!referenced) {
-        entry.status = 'invalid'
-        entry.reason = '出站组已不再被路由规则引用'
+      const fingerprint = scopeFingerprint(scope, candidates)
+      if (entry.fingerprint && entry.fingerprint !== fingerprint) {
+        invalidateEntry(domain, entry, DAO_SKIP_TEXT['rule-changed'])
         dropped.push(domain)
+        continue
       }
+      entry.candidates = candidates
+      entry.fingerprint = fingerprint
+      scope.candidateGroup = scope.outbound
+      entry.scope = scope
     }
     return dropped
+  }
+
+  /**
+   * 计算节点规则的插入位置：跳过开头的 sniff / 全局守卫规则。
+   * 这样节点规则位于业务分流规则之前，又不会破坏 DNS 劫持、Clash 模式等全局行为。
+   */
+  const computeInsertIndex = (rules) => {
+    let index = 0
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i]
+      if (!rule) {
+        index = i + 1
+        continue
+      }
+      const isSniff = rule.action === 'sniff'
+      const isGuard =
+        !!rule.clash_mode ||
+        rule.action === 'hijack-dns' ||
+        !!rule.protocol ||
+        rule.network === 'icmp' ||
+        (Array.isArray(rule.inbound) && !rule.outbound && !rule.action)
+      if (isSniff || isGuard) {
+        index = i + 1
+        continue
+      }
+      break
+    }
+    return index
+  }
+
+  /**
+   * 按 profile 中的 InsertionPoint 计算插入位置：统计其之前“生成器实际会生成”的规则数。
+   * 生成器会跳过 InsertionPoint、未启用的规则与指向未启用入站的规则。
+   */
+  const profileInsertIndex = (profile) => {
+    const rules = Array.isArray(profile?.route?.rules) ? profile.route.rules : null
+    if (!rules) return null
+    const inboundEnabled = (id) => {
+      const inbound = (profile.inbounds || []).find((item) => item && item.id === id)
+      return !!inbound?.enable
+    }
+    let index = 0
+    for (const rule of rules) {
+      if (!rule) continue
+      if (rule.type === 'InsertionPoint') return index
+      if (!rule.enable) continue
+      if (rule.type === 'inbound' && !inboundEnabled(rule.payload)) continue
+      index++
+    }
+    return null
   }
 
   const prepareInjection = async (config, profile) => {
@@ -1519,7 +1801,6 @@ export default (Plugin) => {
     try {
       const settings = readConfig()
       await loadState()
-      await ensureServer()
 
       if (!config.route) throw new Error('配置中没有 route 段')
       if (!Array.isArray(config.route.rules)) config.route.rules = []
@@ -1528,7 +1809,7 @@ export default (Plugin) => {
       if (!Array.isArray(config.inbounds)) config.inbounds = []
 
       runtime.prefix = pickPrefix(config)
-      const directClient = ensureDirectHttpClient(config)
+      runtime.closureCache = {}
       const leaves = collectConfigLeaves(config)
       if (!leaves.length) {
         log('warn', '配置中没有可用的代理节点，跳过注入')
@@ -1539,8 +1820,6 @@ export default (Plugin) => {
       runtime.slots = {}
       runtime.slotNodes = {}
       runtime.slotDomains = {}
-      runtime.slotVersion = {}
-      runtime.contentCache = {}
       runtime.lastWritten = {}
       leaves.forEach((tag, index) => {
         runtime.slots[tag] = index
@@ -1548,66 +1827,78 @@ export default (Plugin) => {
         runtime.slotDomains[index] = []
       })
 
+      // 路由规则任何变化都可能让“域名 → 目标组”失效：只比较候选闭包指纹
+      // 无法发现某个域名被改到直连或另一个组。这里用原始规则做整体指纹。
+      const routeHash = hashString(JSON.stringify(config.route.rules || []))
+      if (state.routeHash && state.routeHash !== routeHash) {
+        let changed = 0
+        for (const [domain, entry] of Object.entries(state.domains)) {
+          if (!entry || entry.status !== 'active' || !entry.chosen) continue
+          invalidateEntry(domain, entry, DAO_SKIP_TEXT['rule-changed'])
+          changed++
+        }
+        if (changed) log('warn', `路由规则已变化，已失效 ${changed} 个域名缓存，等待重新访问`)
+      }
+      state.routeHash = routeHash
+
       const dropped = validateCachedEntries(config)
-      if (dropped.length) log('warn', `配置变化，已失效 ${dropped.length} 个域名缓存`, dropped.slice(0, 20))
+      if (dropped.length) {
+        log('warn', `配置变化，已失效 ${dropped.length} 个域名缓存`, dropped.slice(0, 20))
+      }
 
       for (const [domain, entry] of Object.entries(state.domains)) {
-        if (state.paused) break
         if (!entry || entry.status !== 'active' || !entry.chosen) continue
         const slot = runtime.slots[entry.chosen]
         if (slot === undefined) continue
         runtime.slotDomains[slot].push(domain)
       }
 
-      // 规则集定义
+      // 规则集文件必须先于内核启动写好；写失败的槽位不注入，避免内核启动失败
+      await Plugins.MakeDir(RULESET_DIR).catch(() => {})
+      const fileOk = {}
       for (const slot of Object.keys(runtime.slotNodes)) {
+        fileOk[slot] = await writeRuleSetFile(Number(slot), true)
+      }
+      const okSlots = Object.keys(runtime.slotNodes).filter((slot) => fileOk[slot])
+      if (!okSlots.length) throw new Error('没有可用的规则集文件')
+
+      // 单测速入口：一个 mixed 入站 + 每节点一个用户名，避免几十个端口和入站
+      const usedPorts = collectUsedPorts(config)
+      const testPort = await pickFreePort(settings.testPort, usedPorts)
+      runtime.testPort = testPort
+      runtime.authPass = `dao-${hashString(Plugin.id + ':test:v2')}`
+      runtime.requireAuth = true
+      runtime.testInboundTag = `${runtime.prefix}-test-in`
+      config.inbounds.push({
+        type: 'mixed',
+        tag: runtime.testInboundTag,
+        listen: '127.0.0.1',
+        listen_port: testPort,
+        users: Object.keys(runtime.slotNodes).map((slot) => ({
+          username: `${runtime.prefix}u${slot}`,
+          password: runtime.authPass,
+        })),
+      })
+
+      // 规则集定义（local + source，sing-box 自动热加载文件变化）
+      for (const slot of okSlots) {
         config.route.rule_set.push({
           tag: `${runtime.prefix}-rs-${slot}`,
-          type: 'remote',
+          type: 'local',
           format: 'source',
-          url: `http://127.0.0.1:${runtime.serverPort}/dao/rs-${slot}.json`,
-          initial_path: await Plugins.AbsolutePath(`${RULESET_DIR}/rs-${slot}.json`),
-          update_interval: `${settings.ruleSetInterval}s`,
-          http_client: directClient,
+          path: await Plugins.AbsolutePath(slotFilePath(Number(slot))),
         })
       }
 
-      // 先把 initial_path 文件写好，保证内核无论如何都能启动
-      await Plugins.MakeDir(RULESET_DIR).catch(() => {})
-      const allSlots = Object.keys(runtime.slotNodes).map(Number)
-      for (const slot of allSlots) {
-        const content = getSlotContent(slot).content
-        await Plugins.WriteFile(`${RULESET_DIR}/rs-${slot}.json`, content).catch((error) => {
-          log('warn', `写入规则集文件 rs-${slot} 失败：${error?.message || error}`)
-        })
-        runtime.lastWritten[slot] = content
-      }
-
-      // 测速入口：每个节点一个独立的本地 mixed 入站，端口唯一，天然隔离连接
-      const usedPorts = collectUsedPorts(config)
-      runtime.testInboundTags = []
-      runtime.testPorts = []
-      for (const slot of Object.keys(runtime.slotNodes)) {
-        const port = await pickFreePort(settings.testPort + Number(slot), usedPorts)
-        const inboundTag = `${runtime.prefix}-test-in-${slot}`
-        runtime.testInboundTags.push(inboundTag)
-        runtime.testPorts[Number(slot)] = port
-        config.inbounds.push({
-          type: 'mixed',
-          tag: inboundTag,
-          listen: '127.0.0.1',
-          listen_port: port,
-        })
-      }
-      const workerCount = settings.qualityWorkers
-
-      // 路由规则：测速规则置顶；节点规则放在 sniff 规则之后、其它业务规则之前
+      // 测速路由：auth_user 直接指向节点，必须位于所有业务规则之前
       const testRules = Object.keys(runtime.slotNodes).map((slot) => ({
         action: 'route',
-        inbound: [`${runtime.prefix}-test-in-${slot}`],
+        auth_user: `${runtime.prefix}u${slot}`,
         outbound: runtime.slotNodes[slot],
       }))
-      const nodeRules = Object.keys(runtime.slotNodes).map((slot) => {
+
+      // 节点路由：按规则目标的闭包给域名指定节点
+      const nodeRules = okSlots.map((slot) => {
         const rule = {
           action: 'route',
           clash_mode: 'rule',
@@ -1619,31 +1910,206 @@ export default (Plugin) => {
       })
 
       const originalRules = config.route.rules.slice()
-      let sniffEnd = 0
-      for (let i = 0; i < originalRules.length; i++) {
-        if (originalRules[i]?.action === 'sniff') sniffEnd = i + 1
+      const needsSniff = originalRules.some((rule) => rule && rule.protocol)
+      const hasSniff = originalRules.some((rule) => rule && rule.action === 'sniff')
+      const profileIndex = profileInsertIndex(profile)
+      let insertIndex = computeInsertIndex(originalRules)
+      if (Number.isInteger(profileIndex) && profileIndex >= 0 && profileIndex <= originalRules.length) {
+        insertIndex = profileIndex
+      }
+      const sniffRules = needsSniff && !hasSniff ? [{ action: 'sniff' }] : []
+      if (sniffRules.length) {
+        log('info', '配置中存在 protocol 规则但缺少 sniff 规则，已自动注入 sniff')
       }
       config.route.rules = [
         ...testRules,
-        ...originalRules.slice(0, sniffEnd),
+        ...sniffRules,
+        ...originalRules.slice(0, insertIndex),
         ...nodeRules,
-        ...originalRules.slice(sniffEnd),
+        ...originalRules.slice(insertIndex),
       ]
 
-      runtime.qualityWorkers = workerCount
       runtime.injected = true
       runtime.injectedAt = Date.now()
       runtime.lastInjectionError = ''
       log(
         'info',
-        `已注入：${leaves.length} 个节点规则集，${workerCount} 个测速入口（端口 ${runtime.testPorts.join(', ')}），规则集服务 127.0.0.1:${runtime.serverPort}`,
+        `已注入：${leaves.length} 个节点，${okSlots.length} 个本地规则集，测速入口 127.0.0.1:${testPort}（${runtime.slotDomains ? Object.values(runtime.slotDomains).reduce((n, list) => n + list.length, 0) : 0} 个域名映射）`,
       )
       return config
     } catch (error) {
-      runtime.injected = false
+      resetRuntimeMapping()
       runtime.lastInjectionError = String(error?.message || error)
       log('error', `注入失败，已回退原配置：${runtime.lastInjectionError}`)
       return original
+    }
+  }
+
+  /** 通过读取内核实际使用的 config.json 判断插件是否已注入 */
+  const coreConfigHasInjection = async () => {
+    try {
+      if (!Plugins.APP_TITLE.includes('SingBox')) return runtime.injected
+      const text = await Plugins.ReadFile('data/sing-box/config.json')
+      return /"(dao\d*)-test-in"/.test(text) || /"(dao\d*)-rs-\d+"/.test(text)
+    } catch {
+      return runtime.injected
+    }
+  }
+
+  /** 当前插件实例是否持有可用的槽位/测速入口映射 */
+  const hasRuntimeMapping = () => Object.keys(runtime.slots).length > 0 && runtime.testPort > 0
+
+  /** 清空运行时注入映射（停止状态使用） */
+  const resetRuntimeMapping = () => {
+    runtime.slots = {}
+    runtime.slotNodes = {}
+    runtime.slotDomains = {}
+    runtime.lastWritten = {}
+    runtime.testPort = 0
+    runtime.testInboundTag = ''
+    runtime.requireAuth = false
+    runtime.closureCache = {}
+    runtime.injected = false
+  }
+
+  /**
+   * 从内核正在使用的 config.json 反向恢复运行时映射。
+   * 适用于插件热重载、附着到已在运行的内核等场景。
+   */
+  const reconstructRuntimeFromConfig = async () => {
+    try {
+      if (hasRuntimeMapping()) return true
+      if (!Plugins.APP_TITLE.includes('SingBox')) return false
+      await loadState()
+      const text = await Plugins.ReadFile('data/sing-box/config.json')
+      const config = JSON.parse(text)
+      if (!config || typeof config !== 'object') return false
+
+      const rules = Array.isArray(config.route?.rules) ? config.route.rules : []
+      const nodeRules = rules.filter(
+        (rule) =>
+          rule &&
+          rule.clash_mode === 'rule' &&
+          Array.isArray(rule.rule_set) &&
+          rule.rule_set.length === 1 &&
+          /^dao\d*-rs-\d+$/.test(String(rule.rule_set[0])) &&
+          rule.outbound,
+      )
+      if (!nodeRules.length) return false
+
+      const prefix = String(nodeRules[0].rule_set[0]).replace(/-rs-\d+$/, '')
+      if (!prefix) return false
+
+      const slots = {}
+      const slotNodes = {}
+      const slotDomains = {}
+      const ruleRe = new RegExp(`^${escapeRegExp(prefix)}-rs-(\\d+)$`)
+      for (const rule of nodeRules) {
+        const matched = String(rule.rule_set[0]).match(ruleRe)
+        if (!matched) continue
+        const slot = Number(matched[1])
+        slots[rule.outbound] = slot
+        slotNodes[slot] = rule.outbound
+        slotDomains[slot] = []
+      }
+      if (!Object.keys(slotNodes).length) return false
+
+      const inbound = (config.inbounds || []).find(
+        (item) => String(item?.tag || '') === `${prefix}-test-in`,
+      )
+      const testPort = Number(inbound?.listen_port)
+      if (!testPort) return false
+      const users = Array.isArray(inbound.users) ? inbound.users : []
+      const firstUser = users[0]
+
+      runtime.prefix = prefix
+      runtime.slots = slots
+      runtime.slotNodes = slotNodes
+      runtime.slotDomains = slotDomains
+      runtime.lastWritten = {}
+      runtime.testPort = testPort
+      runtime.testInboundTag = `${prefix}-test-in`
+      runtime.requireAuth = users.length > 0
+      runtime.authPass = firstUser?.password || ''
+      runtime.closureCache = {}
+      runtime.injected = true
+      runtime.injectedAt = Date.now()
+      runtime.lastInjectionError = ''
+
+      await Plugins.MakeDir(RULESET_DIR).catch(() => {})
+      rebuildMappings()
+      await writeRuleSetFiles(Object.keys(slotNodes).map(Number), true)
+      log(
+        'info',
+        `已从当前内核配置恢复注入状态：${Object.keys(slotNodes).length} 个节点槽位，测速入口 127.0.0.1:${testPort}`,
+      )
+      return true
+    } catch (error) {
+      log('warn', `恢复注入状态失败：${error?.message || error}`)
+      return false
+    }
+  }
+
+  /** 客户端退出时可能用内存中的旧元数据回写 plugins.yaml，这里自愈配置项与版本号 */
+  const ensurePluginMetadata = async () => {
+    try {
+      const store = Plugins.usePluginsStore?.()
+      const list = store?.plugins
+      if (!Array.isArray(list)) return
+      const raw = list.find((item) => item && item.id === Plugin.id)
+      if (!raw) return
+      const next = Plugins.deepClone(raw)
+      const configuration = Array.isArray(next.configuration) ? next.configuration : []
+      const obsolete = new Set(['ServerPort', 'RuleSetInterval', 'QualityWorkers'])
+      next.configuration = configuration.filter((item) => item && !obsolete.has(item.key))
+      const ensureItem = (item) => {
+        if (!next.configuration.some((existing) => existing && existing.key === item.key)) {
+          next.configuration.push(item)
+        }
+      }
+      ensureItem({
+        id: 'ID_dbn_metric',
+        title: '最优节点类型',
+        description:
+          '延迟：最小延迟；下载质量：真实下载取最大吞吐；综合评分：吞吐与延迟加权。默认综合评分。切换后需要重新测试。',
+        key: 'MetricType',
+        component: 'Radio',
+        value: 'Balanced',
+        options: ['延迟,Latency', '下载质量,Quality', '综合评分,Balanced'],
+      })
+      ensureItem({
+        id: 'ID_dbn_autostart',
+        title: '跟随 GUI 自动启动',
+        description: '开启后每次启动 GUI 时自动开始域名监控；默认关闭。停止状态下不注入分流规则。',
+        key: 'AutoStartup',
+        component: 'Switch',
+        value: false,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_qpre',
+        title: '质量模式延迟预筛数量',
+        description: '先按延迟筛选出最快的 N 个节点再做串行下载测速，默认 6；0 表示对全部节点测速。',
+        key: 'QualityPreFilterMax',
+        component: 'Input',
+        value: '6',
+        options: [],
+      })
+      const metric = next.configuration.find((item) => item && item.key === 'MetricType')
+      if (metric) {
+        metric.options = ['延迟,Latency', '下载质量,Quality', '综合评分,Balanced']
+      }
+      next.version = DAO_PLUGIN_VERSION
+      if (
+        JSON.stringify(next.configuration) === JSON.stringify(raw.configuration) &&
+        next.version === raw.version
+      ) {
+        return
+      }
+      await store.editPlugin(Plugin.id, next)
+      log('info', '已自动更新插件配置项/版本信息')
+    } catch (error) {
+      console.warn(`[${Plugin.name}]`, '更新插件元数据失败', error)
     }
   }
 
@@ -1658,65 +2124,39 @@ export default (Plugin) => {
     const lines = []
     lines.push(`### 基本信息`)
     lines.push(`- 域名：\`${entry.domain}\``)
-    lines.push(`- 状态：${entry.status}`)
-    lines.push(`- 最优类型：${METRIC_TEXT[entry.metric] || entry.metric}`)
+    lines.push(`- 状态：${entry.status}${entry.refreshing ? '（刷新中）' : ''}`)
+    lines.push(`- 最优类型：${DAO_METRIC_TEXT[entry.metric] || entry.metric}`)
     lines.push(`- 测试地址：\`${entry.testUrl || '-'}\``)
-    lines.push(`- 缓存：${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '-'} → ${entry.expiresAt ? new Date(entry.expiresAt).toLocaleString() : '-'}`)
+    lines.push(
+      `- 缓存：${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '-'} → ${entry.expiresAt ? new Date(entry.expiresAt).toLocaleString() : '-'}`,
+    )
     lines.push(`- 选中节点：${entry.chosen || '-'}`)
+    if (entry.score !== null && entry.score !== undefined) lines.push(`- 评分：${Number(entry.score).toFixed(2)}`)
     if (entry.reason) lines.push(`- 备注：${entry.reason}`)
+    lines.push(`- 缓存指纹：\`${entry.fingerprint || '-'}\``)
     const scope = entry.scope || {}
     lines.push('')
     lines.push(`### 原链路（插件介入前）`)
-    lines.push(`- 类型：${scope.kind === 'final' ? '默认兜底' : '路由规则'}`)
+    lines.push(`- 类型：${scope.kind === 'final' ? '默认兜底 route.final' : '路由规则'}`)
     lines.push(`- 命中规则：\`${escapeCell(scope.rule || '-')}\``)
-    lines.push(`- 目标出站：${scope.outbound || '-'}`)
-    const candidateGroup =
-      scope.candidateGroup || findNearestGroup(scope.chains || [], getProxies())
-    lines.push(`- 候选组（最近出站组）：${candidateGroup || '-'}`)
+    lines.push(`- 规则目标出站组：${scope.outbound || '-'}`)
     lines.push(`- 实际链路：${(scope.chains || []).join(' → ') || '-'}`)
     lines.push(`- 端口/协议：${scope.port || '-'} / ${scope.network || '-'}`)
+    lines.push(`- 候选闭包（${entry.candidates?.length || 0}）：${(entry.candidates || []).slice(0, 60).join('、') || '-'}`)
     lines.push(`- 是否已生效：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '否'}`)
     if (entry.observedNode) lines.push(`- 当前实际节点：${entry.observedNode}`)
     lines.push('')
     lines.push(`### 候选与结果（${entry.results?.length || 0}）`)
     if (entry.results?.length) {
-      lines.push('| 节点 | 结果 | 延迟(ms) | 下载(字节) | 耗时(ms) | TTFB(ms) | 速度(KB/s) | 错误 |')
-      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |')
+      lines.push('| 节点 | 结果 | 延迟(ms) | 速度(KB/s) | 下载(字节) | 状态 | TTFB(ms) | 样本 | 错误 |')
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
       for (const item of entry.results) {
         lines.push(
-          `| ${escapeCell(item.node)} | ${item.ok ? '✅' : '❌'} | ${item.delay ?? '-'} | ${item.bytes ?? '-'} | ${item.elapsedMs ?? '-'} | ${item.ttfbMs ?? '-'} | ${item.speedKbps ? item.speedKbps.toFixed(1) : '-'} | ${escapeCell(item.error || '')} |`,
+          `| ${escapeCell(item.node)} | ${item.ok ? '✅' : '❌'} | ${item.delay ?? '-'} | ${item.speedKbps ? Number(item.speedKbps).toFixed(1) : '-'} | ${item.bytes || '-'} | ${item.status || '-'} | ${item.ttfbMs ?? '-'} | ${item.samples || '-'} | ${escapeCell(item.error || '')} |`,
         )
       }
     } else {
       lines.push('暂无结果')
-    }
-    if (entry.previous?.results?.length) {
-      lines.push('')
-      lines.push(`### 上一次结果（${METRIC_TEXT[entry.previous.metric] || entry.previous.metric}）`)
-      lines.push('| 节点 | 结果 | 延迟(ms) | 下载(字节) | 耗时(ms) | 速度(KB/s) | 错误 |')
-      lines.push('| --- | --- | --- | --- | --- | --- | --- |')
-      for (const item of entry.previous.results) {
-        lines.push(
-          `| ${escapeCell(item.node)} | ${item.ok ? '✅' : '❌'} | ${item.delay ?? '-'} | ${item.bytes ?? '-'} | ${item.elapsedMs ?? '-'} | ${item.speedKbps ? item.speedKbps.toFixed(1) : '-'} | ${escapeCell(item.error || '')} |`,
-        )
-      }
-    }
-    if (entry.alt?.results?.length) {
-      lines.push('')
-      lines.push(
-        `### 另一指标缓存（${METRIC_TEXT[entry.alt.metric] || entry.alt.metric}，切回该类型可直接复用）`,
-      )
-      lines.push(`- 选中节点：${entry.alt.chosen || '-'}`)
-      lines.push(
-        `- 缓存时间：${entry.alt.updatedAt ? new Date(entry.alt.updatedAt).toLocaleString() : '-'} → ${entry.alt.expiresAt ? new Date(entry.alt.expiresAt).toLocaleString() : '-'}`,
-      )
-      lines.push('| 节点 | 结果 | 延迟(ms) | 下载(字节) | 耗时(ms) | 速度(KB/s) | 错误 |')
-      lines.push('| --- | --- | --- | --- | --- | --- | --- |')
-      for (const item of entry.alt.results) {
-        lines.push(
-          `| ${escapeCell(item.node)} | ${item.ok ? '✅' : '❌'} | ${item.delay ?? '-'} | ${item.bytes ?? '-'} | ${item.elapsedMs ?? '-'} | ${item.speedKbps ? item.speedKbps.toFixed(1) : '-'} | ${escapeCell(item.error || '')} |`,
-        )
-      }
     }
     return lines.join('\n')
   }
@@ -1740,10 +2180,11 @@ export default (Plugin) => {
             <div><div style="opacity:.6">注入状态</div><b>{{ injected ? '已注入' : '未注入' }}</b></div>
             <div><div style="opacity:.6">最优类型</div><b>{{ metricText }}</b></div>
             <div><div style="opacity:.6">缓存 TTL</div><b>{{ ttlText }}</b></div>
-            <div><div style="opacity:.6">规则集服务</div><b>{{ serverText }}</b></div>
+            <div><div style="opacity:.6">注入方式</div><b>{{ ruleSetText }}</b></div>
             <div><div style="opacity:.6">测速入口</div><b>{{ testText }}</b></div>
             <div><div style="opacity:.6">缓存域名</div><b>{{ domainCount }}</b></div>
             <div><div style="opacity:.6">队列 / 进行中</div><b>{{ queueText }}</b></div>
+            <div><div style="opacity:.6">节点健康</div><b>{{ healthText }}</b></div>
           </div>
           <div v-if="!paused && !injected && coreRunning" style="margin:8px;padding:8px;border-radius:6px;background:rgba(255,170,0,.12);color:#d48806;">
             监控已启动，但当前内核尚未注入分流规则，请点击右上角「重启内核」应用。
@@ -1751,7 +2192,6 @@ export default (Plugin) => {
           <div v-if="paused && coreRunning" style="margin:8px;padding:8px;border-radius:6px;background:rgba(128,128,128,.12);opacity:.8;">
             插件已停止，当前不应用分流规则。点击「启动」恢复运行（如需注入会提示重启内核）。
           </div>
-          <div v-if="serverError" style="margin:8px;color:#d4380d;">规则集服务异常：{{ serverError }}</div>
           <div v-if="injectionError" style="margin:8px;color:#d4380d;">最近一次注入错误：{{ injectionError }}</div>
         </Card>
 
@@ -1768,12 +2208,12 @@ export default (Plugin) => {
 
         <Card title="策略组选择">
           <template #extra>
-            <span style="opacity:.6;font-size:12px;">Selector 组参与手动固定判定；URLTest 组由 sing-box 自动测速</span>
+            <span style="opacity:.6;font-size:12px;">候选范围 = 规则目标出站组的递归闭包；Selector 手动固定会按策略跳过</span>
           </template>
           <Table :columns="groupColumns" :data-source="groups" />
           <div style="padding:8px;font-size:12px;opacity:.65;line-height:1.7;">
             <div>固定判定：<b>手动固定</b> = Selector 的当前选择是具体节点且不是默认项，按当前策略会跳过该组下的域名；<b>自动</b> = 指向默认项/子组，会从组内为域名挑最优；<b>自动测速</b> = URLTest 组，由 sing-box 自动选节点。</div>
-            <div>管控域名：按「最近出站组（候选组）」统计，显示该组中「已生效 / 已缓存」的域名数量。插件按域名直接指定节点，<b>不会修改策略组自身的当前选择</b>。</div>
+            <div>管控域名：按「规则目标出站组」统计。插件按域名直接指定节点，<b>不会修改策略组自身的当前选择</b>。</div>
           </div>
         </Card>
 
@@ -1806,6 +2246,7 @@ export default (Plugin) => {
         const statusText = (status) => {
           const map = {
             active: '生效中',
+            refreshing: '刷新中',
             stale: '已过期',
             pending: '计算中',
             failed: '失败',
@@ -1821,7 +2262,8 @@ export default (Plugin) => {
             key: 'status',
             align: 'center',
             customRender: ({ value }) => {
-              const color = value === 'active' ? 'green' : value === 'pending' ? 'blue' : value === 'failed' ? 'red' : 'default'
+              const color =
+                value === 'active' ? 'green' : value === 'refreshing' || value === 'pending' ? 'blue' : value === 'failed' ? 'red' : 'default'
               return h(resolveComponent('Tag'), { color }, () => statusText(value))
             },
           },
@@ -1829,18 +2271,15 @@ export default (Plugin) => {
             title: '类型',
             key: 'metric',
             align: 'center',
-            customRender: ({ value }) => METRIC_TEXT[value] || value || '-',
+            customRender: ({ value }) => DAO_METRIC_TEXT[value] || value || '-',
           },
           { title: '最优节点', key: 'chosen', minWidth: '180px' },
-          { title: '原出站', key: 'outbound', minWidth: '140px' },
-          { title: '候选组', key: 'candidateGroup', minWidth: '140px' },
+          { title: '延迟(ms)', key: 'delay', align: 'center' },
+          { title: '速度(KB/s)', key: 'speed', align: 'center' },
+          { title: '评分', key: 'score', align: 'center' },
+          { title: '规则目标', key: 'outbound', minWidth: '140px' },
+          { title: '候选', key: 'candidates', align: 'center' },
           { title: '命中规则', key: 'rule', minWidth: '220px' },
-          {
-            title: '更新时间',
-            key: 'updatedAt',
-            align: 'center',
-            customRender: ({ value }) => (value ? Plugins.formatRelativeTime(value) : '-'),
-          },
           {
             title: '过期时间',
             key: 'expiresAt',
@@ -1869,22 +2308,24 @@ export default (Plugin) => {
           const list = Object.values(state.domains)
             .filter((entry) => entry && entry.domain && (!text || entry.domain.includes(text)))
             .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
-          return list.slice(0, 300).map((entry) => ({
-            id: entry.domain,
-            domain: entry.domain,
-            status: entry.status,
-            metric: entry.metric,
-            chosen: entry.chosen || '-',
-            outbound: entry.scope?.outbound || '-',
-            candidateGroup:
-              entry.scope?.candidateGroup ||
-              findNearestGroup(entry.scope?.chains || [], getProxies()) ||
-              '-',
-            rule: entry.scope?.rule || '-',
-            updatedAt: entry.updatedAt,
-            expiresAt: entry.expiresAt,
-            applied: pausedNow ? '暂停' : entry.appliedAt ? '✅' : '⏳',
-          }))
+          return list.slice(0, 300).map((entry) => {
+            const chosenRow = (entry.results || []).find((item) => item.node === entry.chosen)
+            return {
+              id: entry.domain,
+              domain: entry.domain,
+              status: entry.refreshing ? 'refreshing' : entry.status,
+              metric: entry.metric,
+              chosen: entry.chosen || '-',
+              delay: chosenRow?.delay ?? '-',
+              speed: chosenRow?.speedKbps ? Number(chosenRow.speedKbps).toFixed(1) : '-',
+              score: entry.score !== null && entry.score !== undefined ? Number(entry.score).toFixed(1) : '-',
+              outbound: entry.scope?.outbound || '-',
+              candidates: entry.candidates?.length || 0,
+              rule: entry.scope?.rule || '-',
+              expiresAt: entry.expiresAt,
+              applied: pausedNow ? '暂停' : entry.appliedAt ? '✅' : '⏳',
+            }
+          })
         })
 
         const totalRows = computed(() => {
@@ -1908,14 +2349,13 @@ export default (Plugin) => {
               const nowProxy = proxies[now]
               const nowIsLeaf = !!nowProxy && !Array.isArray(nowProxy.all)
               const manuallyPinned = isSelector && now !== first && nowIsLeaf
+              const closure = resolveClosure(proxy.name, proxies)
+              const healthChecked = closure.filter((tag) => state.nodeHealth[tag]).length
+              const healthOk = closure.filter((tag) => state.nodeHealth[tag]?.ok).length
               let cached = 0
               let active = 0
               for (const entry of entries) {
-                if (!entry) continue
-                const groupTag =
-                  entry.scope?.candidateGroup ||
-                  findNearestGroup(entry.scope?.chains || [], proxies)
-                if (groupTag !== proxy.name) continue
+                if (!entry || entry.scope?.outbound !== proxy.name) continue
                 if (entry.status === 'active' || entry.status === 'pending') cached++
                 if (entry.status === 'active') active++
               }
@@ -1926,6 +2366,8 @@ export default (Plugin) => {
                 now,
                 default: isSelector ? first : '-',
                 state: isSelector ? (manuallyPinned ? '手动固定' : '自动') : '自动测速',
+                candidates: closure.length,
+                health: healthChecked ? `${healthOk}/${healthChecked}` : '-',
                 managed: cached ? `${active}/${cached}` : '0',
               }
             })
@@ -1945,16 +2387,13 @@ export default (Plugin) => {
               h(
                 resolveComponent('Tag'),
                 {
-                  color:
-                    value === '手动固定'
-                      ? 'orange'
-                      : value === '自动测速'
-                        ? 'blue'
-                        : 'green',
+                  color: value === '手动固定' ? 'orange' : value === '自动测速' ? 'blue' : 'green',
                 },
                 () => value,
               ),
           },
+          { title: '闭包节点', key: 'candidates', align: 'center' },
+          { title: '健康通过', key: 'health', align: 'center' },
           { title: '管控域名（生效/缓存）', key: 'managed', align: 'center' },
         ]
 
@@ -2016,19 +2455,25 @@ export default (Plugin) => {
           autoStartupText: computed(() => (tick.value, readConfig().autoStartup ? '开' : '关')),
           injected: computed(() => (tick.value, runtime.injected)),
           coreRunning: computed(() => (tick.value, Plugins.useKernelApiStore().running)),
-          metricText: computed(() => (tick.value, METRIC_TEXT[readConfig().metric])),
+          metricText: computed(() => (tick.value, DAO_METRIC_TEXT[readConfig().metric])),
           ttlText: computed(() => (tick.value, Math.round(readConfig().ttlMs / 60000) + ' 分钟')),
-          serverText: computed(() => (tick.value, runtime.serverPort ? '127.0.0.1:' + runtime.serverPort : '未启动')),
-          testText: computed(() => (tick.value, runtime.testPorts.length ? runtime.testPorts.join(', ') : '-')),
+          ruleSetText: computed(
+            () => (tick.value, `${Object.keys(runtime.slotNodes).length} 个本地规则集`),
+          ),
+          testText: computed(() => (tick.value, runtime.testPort ? '127.0.0.1:' + runtime.testPort : '-')),
           domainCount: computed(() => (tick.value, Object.keys(state.domains).length)),
           queueText: computed(() => (tick.value, runtime.queue.length + ' / ' + runtime.inflight.size)),
-          serverError: computed(() => (tick.value, runtime.serverError)),
+          healthText: computed(() => {
+            tick.value
+            const values = Object.values(state.nodeHealth)
+            return `${values.filter((item) => item?.ok).length} / ${values.length}`
+          }),
           injectionError: computed(() => (tick.value, runtime.lastInjectionError)),
         }
       },
     }
 
-    const modal = Plugins.modal(
+    return Plugins.modal(
       {
         title: Plugin.name,
         maskClosable: true,
@@ -2041,7 +2486,6 @@ export default (Plugin) => {
         default: () => h(component),
       },
     )
-    return modal
   }
 
   // ---------------------------------------------------------------------------
@@ -2049,6 +2493,7 @@ export default (Plugin) => {
   // ---------------------------------------------------------------------------
 
   const Start = async () => {
+    await loadState()
     const kernel = Plugins.useKernelApiStore()
     if (kernel.running) {
       if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
@@ -2064,6 +2509,7 @@ export default (Plugin) => {
         }
         state.paused = false
         runtime.stopRequested = false
+        runtime.statusEpoch++
         Plugin.status = 1
         await saveState()
         try {
@@ -2078,6 +2524,7 @@ export default (Plugin) => {
     }
     state.paused = false
     runtime.stopRequested = false
+    runtime.statusEpoch++
     rebuildMappings()
     Plugin.status = 1
     await saveState()
@@ -2091,17 +2538,20 @@ export default (Plugin) => {
   }
 
   const Stop = async () => {
+    await loadState()
     state.paused = true
     runtime.stopRequested = true
     runtime.metricEpoch++
+    runtime.statusEpoch++
     runtime.queue.length = 0
+    resetOrphanRefreshing()
     for (const cancelId of runtime.cancelIds) {
       try {
         Plugins.HttpCancel(cancelId)
       } catch {}
     }
     markPendingStale('监控已停止，等待重新计算')
-    clearMappings('停止监控')
+    await clearMappings('停止监控')
     runtime.injected = false
     Plugin.status = 2
     await saveState()
@@ -2136,28 +2586,37 @@ export default (Plugin) => {
   }
 
   const ClearCache = async () => {
+    await loadState()
     const ok = await Plugins.confirm('清空缓存', '将删除所有域名缓存并清空当前映射，测试记录会归档保留。是否继续？')
     if (!ok) return
     archiveEntries('手动清空')
-    clearMappings('手动清空')
+    runtime.queue.length = 0
+    await clearMappings('手动清空')
     await saveState()
     Plugins.message.success('缓存已清空')
   }
 
   const RecomputeAll = async () => {
-    const ok = await Plugins.confirm('重新计算', '将把所有已缓存域名标记为过期并重新测试，是否继续？')
+    await loadState()
+    const ok = await Plugins.confirm('重新计算', '将把所有已缓存域名重新测试；重新计算期间继续沿用当前映射。是否继续？',)
     if (!ok) return
     let count = 0
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry || entry.status === 'pending') continue
-      if (!Array.isArray(entry.candidates) || !entry.candidates.length) continue
-      entry.status = 'stale'
+      if (!entry.scope?.outbound) {
+        entry.status = 'stale'
+        entry.reason = '缺少原链路信息，等待重新访问'
+        removeMapping(domain)
+        continue
+      }
+      entry.refreshing = true
       entry.expiresAt = 0
-      enqueue({ domain, scope: entry.scope, candidates: entry.candidates, force: true })
+      enqueue({ domain, scope: entry.scope, force: true, reason: 'manual' })
       count++
     }
     log('info', `已加入重算队列：${count} 个域名`)
     Plugins.message.success(`已加入重算队列：${count} 个域名`)
+    scheduleSave()
   }
 
   const RestartCore = async () => {
@@ -2176,69 +2635,91 @@ export default (Plugin) => {
     }
   }
 
-  const switchMetric = async (metric) => {
-    runtime.metricEpoch++
-    const now = Date.now()
-    let reused = 0
-    let pendingCount = 0
-    for (const entry of Object.values(state.domains)) {
-      if (!entry) continue
-      if (entry.metric === metric) {
-        if (entry.status === 'pending') continue
-        if (
-          entry.status === 'active' &&
-          entry.chosen &&
-          now < entry.expiresAt &&
-          runtime.slots[entry.chosen] !== undefined
-        ) {
-          entry.appliedAt = null
-          entry.observedNode = null
-          continue
-        }
-        if (entry.status === 'active') entry.status = 'stale'
-        entry.expiresAt = 0
-        entry.chosen = null
-        entry.reason = '缓存已过期，等待重新计算'
-        entry.appliedAt = null
-        entry.observedNode = null
-        pendingCount++
-        continue
-      }
-      // 优先复用另一种指标留下的缓存（例如从「下载质量」切回「延迟」）
-      if (promoteAltForMetric(entry, metric, now)) {
-        reused++
-        continue
-      }
-      const current = snapshotResult(entry)
-      entry.alt = current
-      entry.metric = metric
-      entry.results = []
-      entry.chosen = null
-      entry.updatedAt = now
-      entry.expiresAt = 0
-      entry.testUrl = buildTestUrl(entry.domain, entry.scope?.port)
-      entry.previous = null
-      entry.status = 'stale'
-      entry.reason = '已切换最优类型，等待重新计算'
-      entry.retryAt = 0
-      entry.appliedAt = null
-      entry.observedNode = null
-      pendingCount++
+  const bestFromCachedResults = (entry, metric) => {
+    const rows = Array.isArray(entry.results) ? entry.results : []
+    if (!rows.length) return null
+    if (metric === 'Latency') {
+      if (!rows.some((row) => row.latencyOk && Number(row.delay) > 0)) return null
+    } else if (!rows.some((row) => row.downloadOk && Number(row.speedKbps) > 0)) {
+      return null
     }
-    // 丢弃旧指标的在途计算
+    const result = chooseBest(metric, rows, entry.chosen)
+    if (!result.best) return null
+    const chosen = result.best.node
+    if (runtime.slots[chosen] === undefined) return null
+    return result.best
+  }
+
+  const switchMetric = async (metric) => {
+    await loadState()
+    runtime.metricEpoch++
     runtime.queue.length = 0
+    resetOrphanRefreshing()
     for (const cancelId of runtime.cancelIds) {
       try {
         Plugins.HttpCancel(cancelId)
       } catch {}
     }
+    const settings = readConfig()
+    let reused = 0
+    let queued = 0
+    for (const [domain, entry] of Object.entries(state.domains)) {
+      if (!entry) continue
+      if (entry.status === 'pending') {
+        // 指标已变化，旧的 pending 结果不再有效，直接失效等待重新访问
+        invalidateEntry(domain, entry, '最优类型已变化，等待重新计算')
+        continue
+      }
+      if (entry.metric === metric && entry.status === 'active' && entry.chosen && Date.now() < entry.expiresAt) {
+        if (runtime.slots[entry.chosen] !== undefined) continue
+      }
+      const best = bestFromCachedResults(entry, metric)
+      if (best) {
+        entry.metric = metric
+        entry.chosen = best.node
+        entry.score = Number.isFinite(best.score) ? best.score : null
+        entry.status = 'active'
+        entry.expiresAt = Math.min(entry.expiresAt || Date.now() + settings.ttlMs, Date.now() + settings.ttlMs)
+        entry.refreshing = false
+        entry.reason = '已复用已有测速结果'
+        entry.appliedAt = null
+        entry.observedNode = null
+        applyMapping(domain, best.node)
+        reused++
+        continue
+      }
+      entry.metric = metric
+      entry.expiresAt = 0
+      entry.refreshing = true
+      entry.appliedAt = null
+      entry.observedNode = null
+      if (entry.scope?.outbound) {
+        enqueue({ domain, scope: entry.scope, force: true, reason: 'metric' })
+        queued++
+      } else {
+        entry.status = 'stale'
+        entry.refreshing = false
+        entry.reason = '缺少原链路信息，等待重新访问'
+      }
+    }
     rebuildMappings()
     await closeAllConnections()
     log(
       'info',
-      `最优类型切换为「${METRIC_TEXT[metric] || metric}」：复用 ${reused} 个缓存，${pendingCount} 个等待重新计算`,
+      `最优类型切换为「${DAO_METRIC_TEXT[metric] || metric}」：复用 ${reused} 个缓存，${queued} 个等待重新计算`,
     )
     scheduleSave()
+  }
+
+  const markPendingStale = (reason) => {
+    for (const entry of Object.values(state.domains)) {
+      if (entry?.status === 'pending') {
+        entry.status = 'stale'
+        entry.expiresAt = 0
+        entry.refreshing = false
+        entry.reason = reason
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2247,6 +2728,7 @@ export default (Plugin) => {
 
   const onRun = async () => {
     try {
+      await loadState()
       const kernel = Plugins.useKernelApiStore()
       if (kernel.running && !state.paused) {
         if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
@@ -2270,21 +2752,18 @@ export default (Plugin) => {
     await ensurePluginMetadata()
     await loadState()
     const settings = readConfig()
-    // 跟随 GUI 自动启动：开启时每次启动都进入运行状态；关闭时保持停止，等待手动启动
     state.paused = !settings.autoStartup
     runtime.stopRequested = false
+    runtime.statusEpoch++
+    runtime.authPass = `dao-${hashString(Plugin.id + ':test:v2')}`
     ensureConnectionsHandler()
-    try {
-      await ensureServer()
-    } catch (error) {
-      log('error', `启动规则集服务失败：${error?.message || error}`)
-    }
+    startSweepTimer()
     const kernel = Plugins.useKernelApiStore()
     runtime.coreRunning = !!kernel.running
     Plugin.status = state.paused ? 2 : 1
     log(
       'info',
-      `插件已就绪（跟随 GUI 自动启动：${settings.autoStartup ? '开' : '关'}，当前${state.paused ? '已停止' : '运行中'}）`,
+      `插件已就绪（${DAO_PLUGIN_VERSION}，跟随 GUI 自动启动：${settings.autoStartup ? '开' : '关'}，当前${state.paused ? '已停止' : '运行中'}）`,
     )
     scheduleSave()
     if (kernel.running) {
@@ -2304,11 +2783,8 @@ export default (Plugin) => {
     log('info', '插件已启用')
     await ensurePluginMetadata()
     await loadState()
-    try {
-      await ensureServer()
-    } catch (error) {
-      log('error', `启动规则集服务失败：${error?.message || error}`)
-    }
+    ensureConnectionsHandler()
+    startSweepTimer()
     if (state.paused) {
       Plugins.message.info('域名最优节点：插件已启用，但监控处于停止状态，请右键插件选择「启动」')
       return
@@ -2328,12 +2804,16 @@ export default (Plugin) => {
   }
 
   const onDisabled = async () => {
+    await loadState()
     log('info', '插件已禁用')
+    stopSweepTimer()
     state.paused = true
     runtime.stopRequested = true
     runtime.metricEpoch++
+    runtime.statusEpoch++
     runtime.queue.length = 0
-    clearMappings('插件禁用')
+    resetOrphanRefreshing()
+    await clearMappings('插件禁用')
     runtime.injected = false
     await saveState().catch(() => {})
     const kernel = Plugins.useKernelApiStore()
@@ -2348,6 +2828,10 @@ export default (Plugin) => {
   }
 
   const onBeforeCoreStart = async (config, profile) => {
+    await loadState()
+    // 没有可用的状态文件时（首次安装/热重载后），以「跟随 GUI 自动启动」为准，
+    // 避免热重载后默认 paused=false 导致停止状态下意外注入。
+    if (!runtime.stateLoadedFromFile) state.paused = !readConfig().autoStartup
     // 只有运行状态下才注入；停止状态返回原配置，内核中不保留任何插件内容
     if (state.paused) {
       resetRuntimeMapping()
@@ -2358,10 +2842,10 @@ export default (Plugin) => {
   }
 
   const onCoreStarted = async () => {
+    await loadState()
     runtime.coreRunning = true
-    runtime.injected = false
     runtime.stopRequested = false
-    await sleep(500)
+    await sleep(800)
     if (state.paused) {
       log('info', '内核已启动：插件处于停止状态，未注入分流规则')
     } else {
@@ -2396,56 +2880,45 @@ export default (Plugin) => {
   }
 
   const onCoreStopped = async () => {
+    await loadState()
     runtime.coreRunning = false
     runtime.injected = false
     runtime.stopRequested = true
     runtime.metricEpoch++
+    runtime.statusEpoch++
     runtime.queue.length = 0
+    resetOrphanRefreshing()
     for (const cancelId of runtime.cancelIds) {
       try {
         Plugins.HttpCancel(cancelId)
       } catch {}
     }
     markPendingStale('内核已停止，等待重新计算')
+    runtime.testPort = 0
+    runtime.testInboundTag = ''
   }
 
   const onConfigure = async (config, old) => {
     try {
-      const newMetric = String(config?.MetricType || 'Latency')
+      await loadState()
+      const newMetric = String(config?.MetricType || 'Balanced')
       if (String(old?.AutoStartup) !== String(config?.AutoStartup)) {
-        log(
-          'info',
-          `跟随 GUI 自动启动已${config?.AutoStartup ? '开启' : '关闭'}，下次启动 GUI 时生效`,
-        )
+        log('info', `跟随 GUI 自动启动已${config?.AutoStartup ? '开启' : '关闭'}，下次启动 GUI 时生效`)
         Plugins.message.info('跟随 GUI 自动启动设置已保存，下次启动 GUI 时生效')
       }
       if (String(old?.MetricType) !== String(config?.MetricType)) {
-        await switchMetric(newMetric === 'Quality' ? 'Quality' : 'Latency')
+        const metric = ['Latency', 'Quality', 'Balanced'].includes(newMetric) ? newMetric : 'Balanced'
+        await switchMetric(metric)
       }
       if (String(old?.TestPort) !== String(config?.TestPort)) {
         log('warn', '测速入口起始端口已修改，需要重启内核后生效')
         Plugins.message.warn('测速入口端口已修改，请重启内核后生效')
       }
-      if (String(old?.ServerPort) !== String(config?.ServerPort)) {
-        try {
-          await Plugins.StopServer(Plugin.id).catch(() => {})
-          runtime.serverPort = 0
-          await ensureServer()
-          log('warn', '规则集服务端口已修改并重新启动，需要重启内核后生效')
-          Plugins.message.warn('规则集服务端口已修改，请重启内核后生效')
-        } catch (error) {
-          log('error', `规则集服务端口切换失败：${error?.message || error}`)
-        }
-      }
-      if (String(old?.RuleSetInterval) !== String(config?.RuleSetInterval)) {
-        log('warn', '规则集刷新间隔已修改，需要重启内核后生效')
-        Plugins.message.warn('规则集刷新间隔已修改，请重启内核后生效')
-      }
-      if (String(old?.QualityWorkers) !== String(config?.QualityWorkers)) {
-        log('info', '质量测试并发数已修改，仅影响后续测速，无需重启内核')
-      }
       if (String(old?.IncludeUDP) !== String(config?.IncludeUDP)) {
         log('warn', 'UDP 开关已修改，需要重启内核后生效')
+      }
+      if (String(old?.ExcludeNodes) !== String(config?.ExcludeNodes)) {
+        log('warn', '排除节点已修改，将在下次重新计算时生效')
       }
     } catch (error) {
       log('error', `应用插件配置失败：${error?.message || error}`)
@@ -2454,6 +2927,21 @@ export default (Plugin) => {
   }
 
   const onDispose = async () => {
+    runtime.disposed = true
+    runtime.stopRequested = true
+    runtime.statusEpoch++
+    runtime.queue.length = 0
+    for (const cancelId of runtime.cancelIds) {
+      try {
+        Plugins.HttpCancel(cancelId)
+      } catch {}
+    }
+    for (const entry of Object.values(state.domains)) {
+      if (entry) entry.refreshing = false
+    }
+    if (runtime.saveTimer) clearTimeout(runtime.saveTimer)
+    runtime.saveTimer = 0
+    stopSweepTimer()
     await saveState().catch(() => {})
     if (runtime.unregisterConnections) {
       try {
@@ -2461,8 +2949,8 @@ export default (Plugin) => {
       } catch {}
       runtime.unregisterConnections = null
     }
-    await Plugins.StopServer(Plugin.id).catch(() => {})
-    runtime.serverStarted = false
+    if (runtime.writeTimer) clearTimeout(runtime.writeTimer)
+    runtime.writeTimer = 0
   }
 
   return {

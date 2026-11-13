@@ -2,9 +2,9 @@
 # 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
 - id: domain-best-node
   name: 域名最优节点
-  version: v1.0.6
+  version: v2.0.0
   group: Extensions
-  description: 按完整域名为每个站点自动挑选最优境外出站节点；支持延迟/下载质量两种指标、按域名缓存、规则集热更新（无需重启内核）、原链路与测速明细调试。
+  description: 按完整域名为每个站点自动挑选最优境外出站节点；候选范围为规则目标出站组的递归闭包，支持延迟/下载质量/综合评分三种指标、按域名缓存、local 规则集热更新（无需重启内核）、健康探测与熔断。
   tags:
     - 功能扩展
     - 提升体验
@@ -40,16 +40,17 @@
       options: []
     - id: ID_dbn_metric
       title: 最优节点类型
-      description: 延迟：对目标域名取最小延迟；下载质量：对目标域名真实下载测速取最大吞吐。切换后会断开所有连接；另一指标的缓存会保留，切回时可直接复用。
+      description: 延迟：取最小延迟；下载质量：真实下载取最大吞吐；综合评分：吞吐与延迟加权（默认）。切换后会断开连接并重新测试。
       key: MetricType
       component: Radio
-      value: Latency
+      value: Balanced
       options:
         - 延迟,Latency
         - 下载质量,Quality
+        - 综合评分,Balanced
     - id: ID_dbn_ttl
       title: 缓存时间（分钟）
-      description: 域名最优节点的缓存有效期，默认 60 分钟。
+      description: 域名最优节点的缓存有效期，默认 60 分钟；过期后在后台刷新，刷新期间继续沿用当前映射。
       key: CacheTTL
       component: Input
       value: "60"
@@ -68,13 +69,6 @@
       component: Input
       value: "3000"
       options: []
-    - id: ID_dbn_qworkers
-      title: 质量测试并发数
-      description: 同时下载测速的节点数量，默认 4，范围 1-8。只影响测速并发，修改后无需重启内核。
-      key: QualityWorkers
-      component: Input
-      value: "4"
-      options: []
     - id: ID_dbn_qsample
       title: 质量测试采样时长（毫秒）
       description: 每个节点最多下载多长时间，默认 3000。
@@ -84,42 +78,28 @@
       options: []
     - id: ID_dbn_qmax
       title: 质量测试最大下载量（KB）
-      description: 单个节点最多下载的数据量，默认 2048KB。
+      description: 单个节点最多下载的数据量，默认 2048KB；达到上限会主动断开并按已下载字节计算速度。
       key: QualityMaxKB
       component: Input
       value: "2048"
       options: []
     - id: ID_dbn_qpre
       title: 质量模式延迟预筛数量
-      description: 先用延迟剔除不可用节点，再只对延迟最快的 N 个做下载测速；0 表示对全部存活节点测速。
+      description: 先按延迟筛选出最快的 N 个节点再做串行下载测速，默认 6；0 表示对全部存活节点测速（很慢）。
       key: QualityPreFilterMax
       component: Input
-      value: "0"
+      value: "6"
       options: []
     - id: ID_dbn_testport
       title: 测速入口起始端口
-      description: 每个可代理节点占用一个本地 127.0.0.1 端口，从该端口开始递增；启动前会探测端口是否空闲。修改后需重启内核。
+      description: 插件只占一个本地 127.0.0.1 测速端口（单 mixed 入站 + 每节点独立用户名），从该端口开始探测空闲端口。修改后需重启内核。
       key: TestPort
       component: Input
       value: "20124"
       options: []
-    - id: ID_dbn_serverport
-      title: 规则集服务端口
-      description: 插件本地规则集服务端口，供 sing-box 热加载域名映射。修改后需重启界面/内核。
-      key: ServerPort
-      component: Input
-      value: "20125"
-      options: []
-    - id: ID_dbn_interval
-      title: 规则集刷新间隔（秒）
-      description: sing-box 重新拉取本地规则集的间隔，默认 15 秒。越短新映射生效越快，开销越大。
-      key: RuleSetInterval
-      component: Input
-      value: "15"
-      options: []
     - id: ID_dbn_pin
       title: 手动固定节点判定
-      description: 如何处理用户手动固定的节点。
+      description: 如何处理用户手动固定的节点。默认尊重链路中上层 Selector 的固定，但规则目标组本身仍由插件按域名优化。
       key: ManualPinPolicy
       component: Select
       value: chain
@@ -129,21 +109,19 @@
         - 任意非默认选择都跳过,strict
     - id: ID_dbn_ignorepin
       title: 忽略固定判定的策略组
-      description: 命中这些关键词/正则的策略组即使被手动固定也不跳过。例如与「节点智能切换」插件配合时，可填入 节点选择。
+      description: 命中这些关键词/正则的策略组即使被手动固定也不跳过。默认忽略「节点选择 / Select」，用于与「节点智能切换」插件共存（该插件会把节点选择组切到具体节点）。
       key: IgnorePinGroups
       component: InputList
-      value: []
+      value:
+        - 节点选择
+        - Select
       options: []
     - id: ID_dbn_exclude
       title: 排除节点关键词/正则
-      description: 命中任意一条的节点不会作为候选，默认排除流量/到期等信息节点。
+      description: 可选。命中任意一条的节点不会作为候选；默认不排除任何节点，信息节点也会参与测试，由 204 健康探测决定是否可用。
       key: ExcludeNodes
       component: InputList
-      value:
-        - 剩余流量
-        - 距离下次重置
-        - 套餐到期
-        - (^|\s)官网：
+      value: []
       options: []
     - id: ID_dbn_udp
       title: 同时接管 UDP（QUIC）
