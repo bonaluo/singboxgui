@@ -30,7 +30,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.0.0'
+const DAO_PLUGIN_VERSION = 'v2.0.1'
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24
@@ -779,41 +779,57 @@ export default (Plugin) => {
       } catch {}
     }, sampleMs)
 
+    // 兜底：某些网络栈在 HttpCancel 后仍不返回，不能让队列永久卡住
+    let hardTimer = 0
+    const hardTimeout = new Promise((_, reject) => {
+      hardTimer = setTimeout(() => {
+        cancelled = cancelled || 'hard-timeout'
+        try {
+          Plugins.HttpCancel(cancelId)
+        } catch {}
+        reject(new Error('下载超时'))
+      }, sampleMs + 15000)
+    })
+
     try {
-      const result = await Plugins.Download(
-        testUrl,
-        path,
-        {
-          'User-Agent': DAO_BROWSER_UA,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-          'Accept-Encoding': 'identity',
-          'Cache-Control': 'no-cache',
-          Range: `bytes=0-${capBytes - 1}`,
-        },
-        (progress) => {
-          const value = Number(progress) || 0
-          if (value > 0 && !firstByteAt) firstByteAt = Date.now()
-          if (value > progressBytes) progressBytes = value
-          if (value > capBytes && !cancelled) {
-            cancelled = 'cap'
-            try {
-              Plugins.HttpCancel(cancelId)
-            } catch {}
-          }
-        },
-        {
-          Proxy: proxyUrlForSlot(slot),
-          Redirect: true,
-          Timeout: Math.ceil(sampleMs / 1000) + 10,
-          CancelId: cancelId,
-        },
-      )
+      const result = await Promise.race([
+        Plugins.Download(
+          testUrl,
+          path,
+          {
+            'User-Agent': DAO_BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Accept-Encoding': 'identity',
+            'Cache-Control': 'no-cache',
+            Range: `bytes=0-${capBytes - 1}`,
+          },
+          (progress) => {
+            const value = Number(progress) || 0
+            if (value > 0 && !firstByteAt) firstByteAt = Date.now()
+            if (value > progressBytes) progressBytes = value
+            if (value > capBytes && !cancelled) {
+              cancelled = 'cap'
+              try {
+                Plugins.HttpCancel(cancelId)
+              } catch {}
+            }
+          },
+          {
+            Proxy: proxyUrlForSlot(slot),
+            Redirect: true,
+            Timeout: Math.ceil(sampleMs / 1000) + 10,
+            CancelId: cancelId,
+          },
+        ),
+        hardTimeout,
+      ])
       status = Number(result?.status) || 0
     } catch (error) {
       errorText = String(error?.message || error)
     } finally {
       clearTimeout(timer)
+      clearTimeout(hardTimer)
       runtime.cancelIds.delete(cancelId)
     }
 
@@ -2143,7 +2159,14 @@ export default (Plugin) => {
     lines.push(`- 实际链路：${(scope.chains || []).join(' → ') || '-'}`)
     lines.push(`- 端口/协议：${scope.port || '-'} / ${scope.network || '-'}`)
     lines.push(`- 候选闭包（${entry.candidates?.length || 0}）：${(entry.candidates || []).slice(0, 60).join('、') || '-'}`)
-    lines.push(`- 是否已生效：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '否'}`)
+    const mapped = Object.values(runtime.slotDomains).some(
+      (list) => Array.isArray(list) && list.includes(entry.domain),
+    )
+    const expired = !!entry.expiresAt && Date.now() >= entry.expiresAt
+    lines.push(
+      `- 映射状态：${mapped ? (expired ? '已写入（缓存已过期，沿用旧节点）' : '已写入') : '未写入'}`,
+    )
+    lines.push(`- 最近命中映射：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '未观察到'}`)
     if (entry.observedNode) lines.push(`- 当前实际节点：${entry.observedNode}`)
     lines.push('')
     lines.push(`### 候选与结果（${entry.results?.length || 0}）`)
@@ -2202,6 +2225,10 @@ export default (Plugin) => {
             <Button size="small" @click="clearCache">清空缓存</Button>
           </template>
           <Table :columns="columns" :data-source="rows" style="max-height:42vh;" />
+          <div style="padding:8px 8px 0;font-size:12px;opacity:.65;line-height:1.7;">
+            <div>映射：✅ 缓存有效且已写入 · ⚠️ 缓存已过期，旧映射继续生效并等待刷新 · ⏳ 尚未写入 · 暂停。</div>
+            <div>过期条目不会立即断流；后台刷新成功后替换节点，刷新失败则暂时沿用旧节点。</div>
+          </div>
           <div v-if="!rows.length" style="padding:24px;text-align:center;opacity:.5;">暂无缓存域名</div>
           <div v-if="totalRows > rows.length" style="padding:8px;text-align:center;opacity:.5;">仅显示最近 {{ rows.length }} / {{ totalRows }} 条，请用搜索缩小范围</div>
         </Card>
@@ -2245,8 +2272,9 @@ export default (Plugin) => {
 
         const statusText = (status) => {
           const map = {
-            active: '生效中',
+            active: '缓存有效',
             refreshing: '刷新中',
+            expired: '已过期（沿用）',
             stale: '已过期',
             pending: '计算中',
             failed: '失败',
@@ -2263,7 +2291,7 @@ export default (Plugin) => {
             align: 'center',
             customRender: ({ value }) => {
               const color =
-                value === 'active' ? 'green' : value === 'refreshing' || value === 'pending' ? 'blue' : value === 'failed' ? 'red' : 'default'
+                value === 'active' ? 'green' : value === 'expired' ? 'orange' : value === 'refreshing' || value === 'pending' ? 'blue' : value === 'failed' ? 'red' : 'default'
               return h(resolveComponent('Tag'), { color }, () => statusText(value))
             },
           },
@@ -2287,10 +2315,10 @@ export default (Plugin) => {
             customRender: ({ value }) => (value ? Plugins.formatRelativeTime(value) : '-'),
           },
           {
-            title: '生效',
+            title: '映射',
             key: 'applied',
             align: 'center',
-            customRender: ({ value }) => (value ? '✅' : '⏳'),
+            customRender: ({ value }) => value || '⏳',
           },
           {
             title: '操作',
@@ -2305,15 +2333,29 @@ export default (Plugin) => {
           tick.value
           const text = keyword.value.trim().toLowerCase()
           const pausedNow = state.paused
+          const now = Date.now()
+          const mappedDomains = new Set()
+          for (const list of Object.values(runtime.slotDomains)) {
+            if (Array.isArray(list)) for (const domain of list) mappedDomains.add(domain)
+          }
           const list = Object.values(state.domains)
             .filter((entry) => entry && entry.domain && (!text || entry.domain.includes(text)))
             .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
           return list.slice(0, 300).map((entry) => {
             const chosenRow = (entry.results || []).find((item) => item.node === entry.chosen)
+            const expired = !!entry.expiresAt && now >= entry.expiresAt
+            const mapped = mappedDomains.has(entry.domain)
+            const status = entry.refreshing
+              ? 'refreshing'
+              : entry.status === 'active' && expired
+                ? mapped
+                  ? 'expired'
+                  : 'stale'
+                : entry.status
             return {
               id: entry.domain,
               domain: entry.domain,
-              status: entry.refreshing ? 'refreshing' : entry.status,
+              status,
               metric: entry.metric,
               chosen: entry.chosen || '-',
               delay: chosenRow?.delay ?? '-',
@@ -2323,7 +2365,7 @@ export default (Plugin) => {
               candidates: entry.candidates?.length || 0,
               rule: entry.scope?.rule || '-',
               expiresAt: entry.expiresAt,
-              applied: pausedNow ? '暂停' : entry.appliedAt ? '✅' : '⏳',
+              applied: pausedNow ? '暂停' : mapped ? (expired ? '⚠️' : '✅') : '⏳',
             }
           })
         })
@@ -2736,6 +2778,8 @@ export default (Plugin) => {
       } else if (state.paused) {
         runtime.injected = false
       }
+      // 面板打开时补一次检查：GUI 窗口隐藏/锁屏期间定时器可能被挂起
+      if (!state.paused) sweep().catch(() => {})
       if (runtime.dashboardModal) {
         try {
           runtime.dashboardModal.destroy()
