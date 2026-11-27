@@ -1,5 +1,19 @@
 # 变更记录
 
+## v2.0.3（2026-11-28）
+
+### 修复
+
+- **插件自愈可能被元数据 Proxy 的 1 秒缓存覆盖**：GUI 的 `getPluginMetadata` 会把插件对象缓存 1000ms，`Plugin.status` 的 setter 从该缓存取对象再整条写回插件列表。更新后的首个钩子通常在 1 秒内执行，于是即使先做了 `updating = false` 自愈，随后的状态写入仍会把更新前的旧快照（含 `updating = true`、旧版本号、旧配置）写回，导致更新按钮再次转圈、插件元数据自愈失效（安装目录 `plugins.yaml` 版本长期停在 v2.0.0 即此原因）。
+- 插件不再直接执行 `Plugin.status = ...`，统一改为 `writePluginStatus()`：从 store 的插件列表中读取**实时条目**，只修改 `status`（同时确保 `updating = false`）后调用 `updatePluginState` 替换，完全绕开 Proxy 的 1 秒对象缓存；`readPluginStatus()` 同样读取实时条目，避免返回值来自旧缓存。
+- `healPluginEntry()` 改为复用实时条目查找逻辑，行为不变。
+
+### 验证
+
+- 新增带 1 秒缓存的元数据 Proxy 仿真 harness：完整模拟 `getPluginMetadata` 的 `lastPlugin` 缓存、status setter、`updatePluginState` 的 splice 与缓存回写，以及 `_doUpdatePlugin` 的 dispose → 脏快照 → finally 顺序。
+- 验证结果：更新后直接写 `Plugin.status` 会把 `updating = true` 与旧版本号写回列表（复现问题）；改用 `writePluginStatus()` 后，`onReady` / `onCoreStarted` / `Start` / `Stop` 结束时列表仍为 `updating = false`，版本保持 `v2.0.3`。
+- `node --check` 通过；既有生命周期 harness 8/8、store 机制 sim 5/5、硬超时与注入位置 harness 全部通过。
+
 ## v2.0.2（2026-11-28）
 
 ### 修复

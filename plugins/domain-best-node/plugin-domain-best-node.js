@@ -30,7 +30,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.0.2'
+const DAO_PLUGIN_VERSION = 'v2.0.3'
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24
@@ -2066,6 +2066,18 @@ export default (Plugin) => {
     }
   }
 
+  /** 读取插件列表中的实时条目；不经过元数据 Proxy，避免命中其 1 秒对象缓存 */
+  const findLivePluginEntry = () => {
+    try {
+      const store = Plugins.usePluginsStore?.()
+      const list = store?.plugins
+      if (!Array.isArray(list)) return null
+      return list.find((item) => item && item.id === Plugin.id) || null
+    } catch {
+      return null
+    }
+  }
+
   /**
    * GUI 的「更新全部 / 重新加载」会先置 updating=true，再把插件快照写进内部缓存；
    * 之后插件自己写 Plugin.status 时，元数据 Proxy 会用这份快照替换插件列表项，
@@ -2074,14 +2086,45 @@ export default (Plugin) => {
   const healPluginEntry = async () => {
     try {
       const store = Plugins.usePluginsStore?.()
-      const list = store?.plugins
-      if (!Array.isArray(list)) return
-      const raw = list.find((item) => item && item.id === Plugin.id)
-      if (!raw) return
+      const raw = findLivePluginEntry()
+      if (!raw || typeof store?.updatePluginState !== 'function') return
       const next = Plugins.deepClone(raw)
       next.updating = false
       await store.updatePluginState(Plugin.id, next)
     } catch {}
+  }
+
+  /**
+   * 元数据 Proxy 的 getPlugin() 有 1 秒对象缓存，直接写 Plugin.status 可能把更新前
+   * 的旧快照（含 updating=true、旧版本号）写回插件列表。状态写入统一走 store：
+   * 取列表中的实时条目，只改 status 后再替换，绕开这份缓存。
+   */
+  const writePluginStatus = async (value) => {
+    try {
+      const store = Plugins.usePluginsStore?.()
+      const raw = findLivePluginEntry()
+      if (raw && typeof store?.updatePluginState === 'function') {
+        const next = Plugins.deepClone(raw)
+        next.status = value
+        next.updating = false
+        await store.updatePluginState(Plugin.id, next)
+        return
+      }
+    } catch {}
+    try {
+      Plugin.status = value
+    } catch {}
+  }
+
+  /** 读取实时状态；同样避开 Proxy 缓存返回的旧值 */
+  const readPluginStatus = () => {
+    const raw = findLivePluginEntry()
+    if (raw && typeof raw.status === 'number') return raw.status
+    try {
+      return Plugin.status
+    } catch {
+      return 1
+    }
   }
 
   /** 幂等地恢复长驻运行时：连接监听、周期检查，并清理 GUI 可能残留的更新标记 */
@@ -2575,12 +2618,12 @@ export default (Plugin) => {
         ).catch(() => false)
         if (!ok) {
           log('info', '已取消启动（未重启内核）')
-          return Plugin.status
+          return readPluginStatus()
         }
         state.paused = false
         runtime.stopRequested = false
         runtime.statusEpoch++
-        Plugin.status = 1
+        await writePluginStatus(1)
         await saveState()
         try {
           await kernel.restartCore()
@@ -2596,7 +2639,7 @@ export default (Plugin) => {
     runtime.stopRequested = false
     runtime.statusEpoch++
     rebuildMappings()
-    Plugin.status = 1
+    await writePluginStatus(1)
     await saveState()
     if (!kernel.running) {
       log('info', '已启动域名监控；内核未运行，将在下次启动内核时注入分流规则')
@@ -2624,7 +2667,7 @@ export default (Plugin) => {
     markPendingStale('监控已停止，等待重新计算')
     await clearMappings('停止监控')
     runtime.injected = false
-    Plugin.status = 2
+    await writePluginStatus(2)
     await saveState()
 
     const kernel = Plugins.useKernelApiStore()
@@ -2833,7 +2876,7 @@ export default (Plugin) => {
     await ensureRuntime()
     const kernel = Plugins.useKernelApiStore()
     runtime.coreRunning = !!kernel.running
-    Plugin.status = state.paused ? 2 : 1
+    await writePluginStatus(state.paused ? 2 : 1)
     log(
       'info',
       `插件已就绪（${DAO_PLUGIN_VERSION}，跟随 GUI 自动启动：${settings.autoStartup ? '开' : '关'}，当前${state.paused ? '已停止' : '运行中'}）`,
@@ -2937,7 +2980,7 @@ export default (Plugin) => {
     }
     await ensureRuntime()
     if (!state.paused) {
-      Plugin.status = 1
+      await writePluginStatus(1)
       const pinnedGroups = findPinnedGroups()
       if (pinnedGroups.length) {
         log(
@@ -2996,7 +3039,7 @@ export default (Plugin) => {
     } catch (error) {
       log('error', `应用插件配置失败：${error?.message || error}`)
     }
-    return Plugin.status
+    return readPluginStatus()
   }
 
   const onDispose = async () => {

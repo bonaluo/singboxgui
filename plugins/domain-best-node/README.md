@@ -3,7 +3,7 @@
 GUI.for.SingBox 插件：按**完整域名**为每个站点自动挑选对该域名最优的境外出站节点，并缓存结果。
 
 - 插件 id：`domain-best-node`
-- 版本：`v2.0.2`
+- 版本：`v2.0.3`
 - 类型：`File`
 - 入口文件：[plugin-domain-best-node.js](plugin-domain-best-node.js)
 - 适用：GUI.for.SingBox（内置 sing-box 1.14.x 验证；仅支持 sing-box 1.14+）
@@ -330,6 +330,7 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
 
 7. **「更新全部 / 重新加载」后的自愈**
    - GUI 更新本地插件时会先生成一份 `updating = true` 的内部快照；之后插件写 `Plugin.status` 时，GUI 会用该快照替换插件列表项，导致更新按钮永久转圈。插件在 `onDispose` 返回后延后一拍清理这个标记，并在每个生命周期钩子里再次清理，无需重启 GUI。
+   - GUI 的元数据 Proxy 还带有 1 秒对象缓存，直接写 `Plugin.status` 可能把更新前的旧快照（含 `updating = true`、旧版本号）写回列表，覆盖刚完成的自愈与版本更新。插件因此不再直接赋值，而是统一通过 store 读取列表中的实时条目、只修改 `status` 后替换，完全绕开该缓存；读取状态同样走实时条目。
    - GUI 热更新不会重新触发 `onReady`，新实例只在下一个钩子（内核启动、面板打开、菜单动作等）时才被创建。插件在这些入口幂等地重新注册连接监听、恢复周期检查，并恢复插件元数据，避免热更新后后台刷新停摆。
 
 ---

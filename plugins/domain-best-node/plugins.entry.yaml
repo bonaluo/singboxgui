@@ -2,7 +2,7 @@
 # 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
 - id: domain-best-node
   name: 域名最优节点
-  version: v2.0.2
+  version: v2.0.3
   group: Extensions
   description: 按完整域名为每个站点自动挑选最优境外出站节点；候选范围为规则目标出站组的递归闭包，支持延迟/下载质量/综合评分三种指标、按域名缓存、local 规则集热更新（无需重启内核）、健康探测与熔断。
   tags:
