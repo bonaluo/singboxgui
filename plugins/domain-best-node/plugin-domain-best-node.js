@@ -30,7 +30,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.0.3'
+const DAO_PLUGIN_VERSION = 'v2.0.5'
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24
@@ -1087,6 +1087,18 @@ export default (Plugin) => {
       return
     }
 
+    // 运行时映射为空说明尚未注入、内核未运行或热更新后尚未恢复：此时没有任何可用
+    // 候选，不能把「无候选」当成真实结果清空缓存与映射，等映射恢复后再重算。
+    if (!hasRuntimeMapping()) {
+      if (previous) {
+        previous.refreshing = false
+        previous.reason = DAO_SKIP_TEXT['not-injected']
+        scheduleSave()
+      }
+      logSkip(domain, 'not-injected')
+      return
+    }
+
     const proxies = getProxies()
     const group = proxies[scope.outbound]
     if (!group || !Array.isArray(group.all)) {
@@ -2082,32 +2094,40 @@ export default (Plugin) => {
    * GUI 的「更新全部 / 重新加载」会先置 updating=true，再把插件快照写进内部缓存；
    * 之后插件自己写 Plugin.status 时，元数据 Proxy 会用这份快照替换插件列表项，
    * 使 updating 永远为 true，更新按钮一直转圈。这里用干净的条目覆盖列表与缓存。
+   *
+   * 必须原地修改并传回同一个实时条目，不能 deepClone 后替换：GUI 的「运行」按钮
+   * 与插件菜单会在调用钩子前于同一条目上置 running=true，并在钩子返回后对同一
+   * 引用写 running=false。一旦条目被替换，复位会落在已移出数组的旧对象上，新条目
+   * 一直保留 running=true，运行按钮永久转圈。
    */
   const healPluginEntry = async () => {
     try {
       const store = Plugins.usePluginsStore?.()
       const raw = findLivePluginEntry()
       if (!raw || typeof store?.updatePluginState !== 'function') return
-      const next = Plugins.deepClone(raw)
-      next.updating = false
-      await store.updatePluginState(Plugin.id, next)
+      raw.updating = false
+      await store.updatePluginState(Plugin.id, raw)
     } catch {}
   }
 
   /**
    * 元数据 Proxy 的 getPlugin() 有 1 秒对象缓存，直接写 Plugin.status 可能把更新前
    * 的旧快照（含 updating=true、旧版本号）写回插件列表。状态写入统一走 store：
-   * 取列表中的实时条目，只改 status 后再替换，绕开这份缓存。
+   * 取列表中的实时条目，原地改 status（保留对象身份）后交回 store 持久化。
+   * 找到实时条目后即使保存失败也不回退到元数据 Proxy，避免旧快照再次替换条目。
    */
   const writePluginStatus = async (value) => {
     try {
       const store = Plugins.usePluginsStore?.()
       const raw = findLivePluginEntry()
       if (raw && typeof store?.updatePluginState === 'function') {
-        const next = Plugins.deepClone(raw)
-        next.status = value
-        next.updating = false
-        await store.updatePluginState(Plugin.id, next)
+        raw.status = value
+        raw.updating = false
+        try {
+          await store.updatePluginState(Plugin.id, raw)
+        } catch (error) {
+          console.warn(`[${Plugin.name}]`, '保存插件状态失败；已保留实时条目，不回退到元数据 Proxy', error)
+        }
         return
       }
     } catch {}
@@ -2132,6 +2152,20 @@ export default (Plugin) => {
     ensureConnectionsHandler()
     startSweepTimer()
     await healPluginEntry()
+  }
+
+  /**
+   * 确保运行时映射可用；不可用时返回 false，调用方应中止而非入队，
+   * 而不是让计算任务把「没有候选」当成真实结果清空缓存与映射。
+   */
+  const ensureRuntimeReady = async () => {
+    await ensureRuntime()
+    if (hasRuntimeMapping()) return true
+    try {
+      const kernel = Plugins.useKernelApiStore()
+      if (kernel.running && (await reconstructRuntimeFromConfig())) return true
+    } catch {}
+    return false
   }
 
   /** 客户端退出时可能用内存中的旧元数据回写 plugins.yaml，这里自愈配置项与版本号 */
@@ -2192,7 +2226,16 @@ export default (Plugin) => {
       ) {
         return
       }
-      await store.editPlugin(Plugin.id, next)
+      // 同样原地写入实时条目（保留对象身份），避免在 onReady/onEnabled 的 await
+      // 期间替换条目，使 GUI 的 running/loading 复位落在旧对象上。见 healPluginEntry。
+      if (typeof store?.updatePluginState === 'function') {
+        raw.updating = false
+        raw.configuration = next.configuration
+        raw.version = next.version
+        await store.updatePluginState(Plugin.id, raw)
+      } else {
+        await store.editPlugin(Plugin.id, next)
+      }
       log('info', '已自动更新插件配置项/版本信息')
     } catch (error) {
       console.warn(`[${Plugin.name}]`, '更新插件元数据失败', error)
@@ -2712,6 +2755,11 @@ export default (Plugin) => {
 
   const RecomputeAll = async () => {
     await loadState()
+    if (!(await ensureRuntimeReady())) {
+      log('warn', '重新计算已取消：运行时映射未就绪（未注入或热更新后尚未恢复），缓存与映射保持不变')
+      Plugins.message.warn('运行时映射未就绪，无法重新计算；请先启动插件或重启内核后再试')
+      return
+    }
     const ok = await Plugins.confirm('重新计算', '将把所有已缓存域名重新测试；重新计算期间继续沿用当前映射。是否继续？',)
     if (!ok) return
     let count = 0
@@ -2766,6 +2814,14 @@ export default (Plugin) => {
 
   const switchMetric = async (metric) => {
     await loadState()
+    if (!(await ensureRuntimeReady())) {
+      log(
+        'warn',
+        `最优类型已切换为「${DAO_METRIC_TEXT[metric] || metric}」，但运行时映射未就绪，本次不重算；缓存与映射保持不变，恢复后自动按新类型刷新`,
+      )
+      Plugins.message.warn('运行时映射未就绪，最优类型已保存；注入恢复后会自动按新类型重算')
+      return
+    }
     runtime.metricEpoch++
     runtime.queue.length = 0
     resetOrphanRefreshing()

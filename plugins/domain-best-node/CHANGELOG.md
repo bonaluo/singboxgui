@@ -1,5 +1,32 @@
 # 变更记录
 
+## v2.0.5（2026-11-28）
+
+### 修复
+
+- **点击「运行」按钮后按钮永久转圈**：GUI 的 `handleOnRun` 在调用 `manualTrigger` 前把 `p.running = true` 写在插件列表的条目对象上，插件返回后再对同一引用写 `false`。插件在 `onRun` 开头的 `ensureRuntime()` → `healPluginEntry()` 中用 `deepClone` 复制实时条目并 `updatePluginState` 整条替换，条目身份随之改变；复位语句落在已移出数组的旧对象上，新条目一直保留 `running = true`，运行按钮持续转圈，且因 `loading` 带 `pointer-events-none` 无法再次点击，只能重启 GUI。插件菜单「启动 / 停止」经由 `writePluginStatus()` 也有同样问题。
+- 自愈与状态/元数据写入改为**原地修改实时条目并传回同一对象**（`healPluginEntry`、`writePluginStatus`、`ensurePluginMetadata`），不再 `deepClone` 后替换，保留对象身份；GUI 对同一条目的 `running`/`loading` 复位因此能正常生效。
+- `writePluginStatus()` 在找到实时条目但保存失败时不再回退到元数据 Proxy，避免其 1 秒缓存快照再次替换条目。
+
+### 验证
+
+- 新增真实 Vue 3.5.44 + Pinia store 仿真 harness：用 `effect` 观察 `store.plugins`，模拟「运行」按钮（`p.running = true` → `onRun` → `p.running = false`）与插件菜单「停止」；修复前稳定复现条目被替换、`running` 残留且 effect 观察不到复位，修复后条目身份、按钮状态与落盘均正确，21/21 通过。
+- 既有 harness 全部回归通过：元数据缓存 19/19、运行时映射守卫 11/11、生命周期 8/8、更新转圈仿真 5/5、硬超时与注入位置；`node --check` 通过。
+
+## v2.0.4（2026-11-28）
+
+### 修复
+
+- **运行时映射为空时，计算任务会误把全部域名判为「无候选」并持久化清空映射**：热更新/重载后的新实例、内核未运行或尚未注入时，`runtime.slots` 为空；此时「重新计算全部」、切换最优类型、周期检查与连接触发入队的任务，都会因候选过滤依赖槽位而得到空候选，进而把条目置为 stale、删除映射并保存。
+- `computeJob` 增加运行时映射守卫：映射为空时直接跳过，只清除本任务的 `refreshing` 标记并记录「内核尚未注入分流规则」，不改变条目状态、不删除映射，等映射恢复后再重算。
+- `RecomputeAll` 与 `switchMetric` 入口新增 `ensureRuntimeReady()`：必要时从 `data/sing-box/config.json` 反向重建运行时映射；仍不可用则提示并中止，缓存与映射保持不变。最优类型的修改会在映射恢复后由周期检查/连接访问按新指标自动生效。
+- 说明：`ensureRuntimeReady()` 复用 `ensureRuntime()`，同时恢复连接监听与周期检查并清理 GUI 更新标记。
+
+### 验证
+
+- 新增 harness：预置「已过期且 active」的缓存条目，在运行时映射为空时分别触发「重新计算全部」「切换最优类型」与面板打开触发的周期检查（`onRun` → `sweep` 入队 → `computeJob`）；条目保持 `active`、`chosen` 不变，`reason` 记录为「内核尚未注入分流规则」，未发生 removeMapping。未注入时连接监听本身会在入口提前返回，不会入队。
+- 注入/重建恢复映射后再次「重新计算全部」可正常入队并提示成功；`node --check` 与既有生命周期、元数据缓存、硬超时/注入位置 harness 全部回归通过。
+
 ## v2.0.3（2026-11-28）
 
 ### 修复
