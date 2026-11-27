@@ -3,7 +3,7 @@
 GUI.for.SingBox 插件：按**完整域名**为每个站点自动挑选对该域名最优的境外出站节点，并缓存结果。
 
 - 插件 id：`domain-best-node`
-- 版本：`v2.0.0`
+- 版本：`v2.0.2`
 - 类型：`File`
 - 入口文件：[plugin-domain-best-node.js](plugin-domain-best-node.js)
 - 适用：GUI.for.SingBox（内置 sing-box 1.14.x 验证；仅支持 sing-box 1.14+）
@@ -328,6 +328,10 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
    - 所有菜单动作、配置变更与保存入口都会先等待状态加载完成，热重载后的新实例不会用空状态覆盖磁盘缓存。
    - 插件热重载、附着到已运行内核时，会先从 state 恢复域名缓存，再从 `data/sing-box/config.json` 反向恢复前缀、槽位、用户名与测速端口，重建的规则集不会丢失已有映射。
 
+7. **「更新全部 / 重新加载」后的自愈**
+   - GUI 更新本地插件时会先生成一份 `updating = true` 的内部快照；之后插件写 `Plugin.status` 时，GUI 会用该快照替换插件列表项，导致更新按钮永久转圈。插件在 `onDispose` 返回后延后一拍清理这个标记，并在每个生命周期钩子里再次清理，无需重启 GUI。
+   - GUI 热更新不会重新触发 `onReady`，新实例只在下一个钩子（内核启动、面板打开、菜单动作等）时才被创建。插件在这些入口幂等地重新注册连接监听、恢复周期检查，并恢复插件元数据，避免热更新后后台刷新停摆。
+
 ---
 
 ## 已知限制
@@ -372,7 +376,7 @@ v1.0.0 的历史验证见 [CHANGELOG.md](CHANGELOG.md)。v2.0.0 使用 GUI.for.S
 | `onCoreStarted` | 校验注入结果、提示固定组 |
 | `onCoreStopped` | 取消在途测速、清理队列 |
 | `onConfigure` | 指标切换、端口/UDP 变更提示 |
-| `onDispose` | 保存状态、注销监听 |
+| `onDispose` | 保存状态、注销监听、延后清理 GUI 的更新标记 |
 | `Start` / `Stop` / `ClearCache` / `RecomputeAll` / `RestartCore` | 菜单动作 |
 
 ### 依赖的关键 API

@@ -30,7 +30,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.0.1'
+const DAO_PLUGIN_VERSION = 'v2.0.2'
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24
@@ -2066,6 +2066,31 @@ export default (Plugin) => {
     }
   }
 
+  /**
+   * GUI 的「更新全部 / 重新加载」会先置 updating=true，再把插件快照写进内部缓存；
+   * 之后插件自己写 Plugin.status 时，元数据 Proxy 会用这份快照替换插件列表项，
+   * 使 updating 永远为 true，更新按钮一直转圈。这里用干净的条目覆盖列表与缓存。
+   */
+  const healPluginEntry = async () => {
+    try {
+      const store = Plugins.usePluginsStore?.()
+      const list = store?.plugins
+      if (!Array.isArray(list)) return
+      const raw = list.find((item) => item && item.id === Plugin.id)
+      if (!raw) return
+      const next = Plugins.deepClone(raw)
+      next.updating = false
+      await store.updatePluginState(Plugin.id, next)
+    } catch {}
+  }
+
+  /** 幂等地恢复长驻运行时：连接监听、周期检查，并清理 GUI 可能残留的更新标记 */
+  const ensureRuntime = async () => {
+    ensureConnectionsHandler()
+    startSweepTimer()
+    await healPluginEntry()
+  }
+
   /** 客户端退出时可能用内存中的旧元数据回写 plugins.yaml，这里自愈配置项与版本号 */
   const ensurePluginMetadata = async () => {
     try {
@@ -2075,6 +2100,8 @@ export default (Plugin) => {
       const raw = list.find((item) => item && item.id === Plugin.id)
       if (!raw) return
       const next = Plugins.deepClone(raw)
+      // 顺手清掉「更新全部」可能留下的转圈标记，避免元数据自愈把它写回去
+      next.updating = false
       const configuration = Array.isArray(next.configuration) ? next.configuration : []
       const obsolete = new Set(['ServerPort', 'RuleSetInterval', 'QualityWorkers'])
       next.configuration = configuration.filter((item) => item && !obsolete.has(item.key))
@@ -2536,6 +2563,7 @@ export default (Plugin) => {
 
   const Start = async () => {
     await loadState()
+    await ensureRuntime()
     const kernel = Plugins.useKernelApiStore()
     if (kernel.running) {
       if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
@@ -2581,6 +2609,7 @@ export default (Plugin) => {
 
   const Stop = async () => {
     await loadState()
+    await ensureRuntime()
     state.paused = true
     runtime.stopRequested = true
     runtime.metricEpoch++
@@ -2771,6 +2800,7 @@ export default (Plugin) => {
   const onRun = async () => {
     try {
       await loadState()
+      await ensureRuntime()
       const kernel = Plugins.useKernelApiStore()
       if (kernel.running && !state.paused) {
         if (!hasRuntimeMapping()) await reconstructRuntimeFromConfig()
@@ -2800,8 +2830,7 @@ export default (Plugin) => {
     runtime.stopRequested = false
     runtime.statusEpoch++
     runtime.authPass = `dao-${hashString(Plugin.id + ':test:v2')}`
-    ensureConnectionsHandler()
-    startSweepTimer()
+    await ensureRuntime()
     const kernel = Plugins.useKernelApiStore()
     runtime.coreRunning = !!kernel.running
     Plugin.status = state.paused ? 2 : 1
@@ -2827,8 +2856,7 @@ export default (Plugin) => {
     log('info', '插件已启用')
     await ensurePluginMetadata()
     await loadState()
-    ensureConnectionsHandler()
-    startSweepTimer()
+    await ensureRuntime()
     if (state.paused) {
       Plugins.message.info('域名最优节点：插件已启用，但监控处于停止状态，请右键插件选择「启动」')
       return
@@ -2873,6 +2901,7 @@ export default (Plugin) => {
 
   const onBeforeCoreStart = async (config, profile) => {
     await loadState()
+    await ensureRuntime()
     // 没有可用的状态文件时（首次安装/热重载后），以「跟随 GUI 自动启动」为准，
     // 避免热重载后默认 paused=false 导致停止状态下意外注入。
     if (!runtime.stateLoadedFromFile) state.paused = !readConfig().autoStartup
@@ -2906,7 +2935,7 @@ export default (Plugin) => {
         log('warn', `检查注入状态失败：${error?.message || error}`)
       }
     }
-    ensureConnectionsHandler()
+    await ensureRuntime()
     if (!state.paused) {
       Plugin.status = 1
       const pinnedGroups = findPinnedGroups()
@@ -2995,6 +3024,11 @@ export default (Plugin) => {
     }
     if (runtime.writeTimer) clearTimeout(runtime.writeTimer)
     runtime.writeTimer = 0
+    // 「更新全部 / 重新加载」在 dispose 返回后才把带 updating=true 的快照写回缓存，
+    // 延后一拍清理，避免更新按钮永久转圈；被删除或禁用时该调用会安全地无操作。
+    setTimeout(() => {
+      healPluginEntry().catch(() => {})
+    }, 0)
   }
 
   return {

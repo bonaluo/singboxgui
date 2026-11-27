@@ -1,5 +1,18 @@
 # 变更记录
 
+## v2.0.2（2026-11-28）
+
+### 修复
+
+- **「检查更新 → 更新全部」后本地插件的更新按钮永久转圈**：GUI 在更新本地（`type: File`、无云端地址）插件时，会先写入一份 `updating = true` 的内部快照；之后插件写 `Plugin.status` 时，元数据 Proxy 会用这份快照替换插件列表项，使 `updating` 永远为 true。插件现在在 `onDispose` 返回后延后一拍、并在所有生命周期钩子里用干净条目覆盖列表与缓存，更新按钮随即恢复，且该标记不会被持久化到 `plugins.yaml`。
+- **热更新后后台刷新停摆**：GUI 的「更新全部 / 重新加载」只销毁实例并清空模块缓存，不会重新触发 `onReady`，因此连接监听与周期检查不会自动恢复。新实例在下一个钩子（`onBeforeCoreStart` / `onCoreStarted` / `onRun` / `Start` / `Stop`）中被创建时会幂等地重新注册连接监听、启动周期检查并恢复元数据。
+
+### 验证
+
+- GUI store 机制对照：按 `_doUpdatePlugin` 的真实顺序（`disposePluginInstance` → `upsertPluginCache(updating=true)` → `finally` 只清旧对象）与元数据 Proxy 的状态写入路径建模，5/5 项通过：更新后缓存快照携带 `updating=true`；状态写入会把该快照写回列表（复现转圈）；插件侧自愈可清除标记。
+- 生命周期 harness（模拟 Pinia store 的 `updatePluginState` 替换与缓存回写）8/8 项通过：首次加载注册连接监听；更新后缓存脏；`onDispose` 的延迟自愈清除缓存；状态写入不再带回转圈；模块重建后 `onCoreStarted` 清除脏缓存并阻止转圈；`onRun` 同样自愈。
+- `node --check` 通过；硬超时与注入位置 harness 复跑通过（节点规则仍插入 `sniff` 之后）。
+
 ## v2.0.1（2026-11-15）
 
 ### 修复
