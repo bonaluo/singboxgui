@@ -2,9 +2,9 @@
 # 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
 - id: domain-best-node
   name: 域名最优节点
-  version: v2.0.5
+  version: v2.1.0
   group: Extensions
-  description: 按完整域名为每个站点自动挑选最优境外出站节点；候选范围为规则目标出站组的递归闭包，支持延迟/下载质量/综合评分三种指标、按域名缓存、local 规则集热更新（无需重启内核）、健康探测与熔断。
+  description: 按完整域名选择「对该站点真实可用且最快」的境外出站节点；先对全部候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。候选范围为规则目标出站组的递归闭包，支持 local 规则集热更新与节点健康分层。
   tags:
     - 功能扩展
     - 提升体验
@@ -40,7 +40,7 @@
       options: []
     - id: ID_dbn_metric
       title: 最优节点类型
-      description: 延迟：取最小延迟；下载质量：真实下载取最大吞吐；综合评分：吞吐与延迟加权（默认）。切换后会断开连接并重新测试。
+      description: 先判定站点可用性，再在可行节点内排序。延迟：只按可达延迟；下载质量：真实下载取最大吞吐；综合评分：吞吐与延迟加权（默认）。切换后会断开连接，并按已有可用性证据重选或重新测试。
       key: MetricType
       component: Radio
       value: Balanced
@@ -84,8 +84,8 @@
       value: "2048"
       options: []
     - id: ID_dbn_qpre
-      title: 质量模式延迟预筛数量
-      description: 先按延迟筛选出最快的 N 个节点再做串行下载测速，默认 6；0 表示对全部存活节点测速（很慢）。
+      title: 质量模式优先测速数量
+      description: 可用性探测通过后，优先对延迟最低的 N 个可行节点做串行下载测速，默认 6；其余可行节点按轮转补测，避免后面的节点永远测不到。0 表示对全部可行节点测速（很慢）。
       key: QualityPreFilterMax
       component: Input
       value: "6"
@@ -118,10 +118,20 @@
       options: []
     - id: ID_dbn_exclude
       title: 排除节点关键词/正则
-      description: 可选。命中任意一条的节点不会作为候选；默认不排除任何节点，信息节点也会参与测试，由 204 健康探测决定是否可用。
+      description: 可选。命中任意一条的节点不会作为候选。
       key: ExcludeNodes
       component: InputList
       value: []
+      options: []
+    - id: ID_dbn_infonode
+      title: 信息节点关键词/正则
+      description: 命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期」之类的信息节点参与测速。默认排除三项；清空后不排除任何信息节点。
+      key: InfoNodePattern
+      component: InputList
+      value:
+        - 剩余流量
+        - 套餐到期
+        - 到期时间
       options: []
     - id: ID_dbn_udp
       title: 同时接管 UDP（QUIC）

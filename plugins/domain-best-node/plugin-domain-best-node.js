@@ -1,28 +1,27 @@
 /**
- * 域名最优节点（Domain Best Node）v2
+ * 域名最优节点（Domain Best Node）v2.1.0
  *
- * 目标：为每个访问域名自动挑选对该域名最优的境外出站节点，并缓存结果。
+ * 目标：为每个访问域名挑选「对该站点真实可用且最快」的境外出站节点。
+ * 可用性优先（availability-first）：延迟低、带宽高但对本站点返回 403 的节点不是最优。
  *
- * 工作原理（v2）：
+ * 工作原理：
  *  1. 通过 Clash API 的 /connections 观察新连接，读取 rule / chains / metadata.host，
  *     还原「原链路」：命中的规则、规则目标出站组（或 route.final）。
- *  2. 候选范围 = 规则目标出站组的「递归闭包」中的全部叶子节点。
- *     例如规则指向 🚀 节点选择，则 🎈 自动选择 等子组里的节点也会参与测速。
- *     如果规则目标本身就是具体节点、直连、拒绝，或链路中有被手动固定的 Selector，则跳过。
- *  3. 候选节点先做一次中立的 204 健康探测（不是按名字排除），
- *     信息节点/非代理节点会自然落选；健康探测整体不可用时自动回退为不拦截。
- *  4. 指标：
- *       - Latency：Clash API 延迟测试（对目标域名，失败重试一次）
- *       - Quality：延迟预筛后串行真实下载目标域名，按吞吐排序
- *       - Balanced：延迟预筛 + 串行下载，按「吞吐/(1+延迟/200)」综合评分
- *     选中结果带滞回（20% 分数优势）与节点熔断，避免频繁切换。
+ *  2. 候选范围 = 规则目标出站组的「递归闭包」中的全部叶子节点；信息节点
+ *     （剩余流量/套餐到期/到期时间）在候选层排除。
+ *  3. 对全部候选做廉价状态探测（Range 约 16KB、2 秒），把结果分类为
+ *     ok / blocked / ambiguous / auth_required / not_found / server_error /
+ *     network_error / local_error / unknown，并以证据形式缓存。
+ *     根路径 403/451 默认 ambiguous；只有扩展上报的真实资源 403 或同轮存在
+ *     2xx 对照时才升级为 blocked。
+ *  4. 可行集 F = 新鲜 ok 且未被 blocked≥中 排除的候选。延迟/吞吐只在 F 内排序；
+ *     F 为空时不固定、不按延迟猜测、撤销无新鲜 ok 证据的旧映射，回退原路由。
  *  5. 每个节点对应一个本地规则集文件 data/third/<id>/rulesets/rs-<slot>.json，
  *     sing-box 使用 local 规则集并自动热加载（文件变化约 100ms 内生效）。
  *  6. onBeforeCoreStart 注入：
  *       - 一个 mixed 测速入口（127.0.0.1，每节点一个 users 用户名）
  *       - auth_user → 节点 的测速路由
  *       - local 规则集定义与「域名 → 节点」节点路由
- *     不再需要插件 HTTP 服务、每节点独立端口或 remote 规则集轮询。
  *
  * 安全兜底：
  *  - 注入过程任何异常都回退原配置，不会导致内核启动失败。
@@ -30,16 +29,53 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.0.5'
+const DAO_PLUGIN_VERSION = 'v2.1.0'
+const DAO_STATS_VERSION = 2
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24
+const DAO_MAX_FEASIBLE = 32
+const DAO_MAX_STATE_BYTES = 8 * 1024 * 1024
+const DAO_PROBE_SAMPLE_MS = 2000
+const DAO_PROBE_MAX_KB = 16
+const DAO_AVAILABILITY_TTL_MS = 15 * 60 * 1000
+const DAO_BLOCKED_HIGH_TTL_MS = 30 * 60 * 1000
+const DAO_BLOCKED_MEDIUM_TTL_MS = 10 * 60 * 1000
+const DAO_AMBIGUOUS_TTL_MS = 5 * 60 * 1000
+const DAO_NOT_FOUND_TTL_MS = 10 * 60 * 1000
+const DAO_SERVER_ERROR_TTL_MS = 5 * 60 * 1000
+const DAO_NETWORK_TTL_MS = 5 * 60 * 1000
+const DAO_UNKNOWN_TTL_MS = 5 * 60 * 1000
+const DAO_HEALTH_TTL_MS = 10 * 60 * 1000
+const DAO_HEALTH_RETRY_MS = 60 * 1000
+const DAO_GLOBAL_OPEN_MS = 10 * 60 * 1000
+const DAO_RETRY_MS = 5 * 60 * 1000
+const DAO_INFO_NODE_DEFAULT = ['剩余流量', '套餐到期', '到期时间']
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 const DAO_METRIC_TEXT = { Latency: '延迟', Quality: '下载质量', Balanced: '综合评分' }
 const DAO_GROUP_TYPES = new Set(['selector', 'urltest'])
 const DAO_NON_PROXY_TYPES = new Set(['direct', 'block', 'dns'])
+const DAO_CONFIDENCE_RANK = { low: 1, medium: 2, high: 3 }
+const DAO_SOURCE_RANK = {
+  health_probe: 0,
+  delay_probe: 1,
+  root_probe: 2,
+  quality_probe: 3,
+  extension_real: 4,
+}
+const DAO_EMPTY_REASON_TEXT = {
+  'no-candidates': '没有候选节点',
+  'all-blocked': '所有候选都被该站点拒绝（403/451）',
+  'root-probe-ambiguous': '根路径探测 403/401，无法判定节点是否可用',
+  'root-path-not-found': '根路径探测 404，探测路径无效',
+  'site-error': '站点返回 5xx',
+  'rate-limited': '站点限流（429）',
+  'all-network-error': '所有候选网络不可达',
+  'insufficient-evidence': '证据不足，未找到可用节点',
+  'no-valid-sample': '有可用节点，但没有有效测速样本',
+}
 
 const DAO_SKIP_TEXT = {
   'no-host': '无域名',
@@ -85,8 +121,10 @@ export default (Plugin) => {
     routeHash: '',
     // 节点健康：tag -> { ok, status, at }
     nodeHealth: {},
-    // 节点失败统计：tag -> { fails, lastFailAt, okAt, openUntil }
+    // 节点传输统计：tag -> { fails, lastFailAt, okAt, openUntil, ... }
     nodeStats: {},
+    // 可用性证据/迁移版本
+    statsVersion: 0,
   })
 
   const runtime = {
@@ -122,6 +160,7 @@ export default (Plugin) => {
     cancelIds: new Set(),
     stopRequested: false,
     metricEpoch: 0,
+    qualityCursor: 0,
 
     healthInflight: new Set(),
     skipLoggedAt: {},
@@ -154,6 +193,9 @@ export default (Plugin) => {
     const ignorePinGroups = Array.isArray(Plugin.IgnorePinGroups)
       ? Plugin.IgnorePinGroups.map((v) => String(v || '')).filter(Boolean)
       : []
+    const infoNodePatterns = Array.isArray(Plugin.InfoNodePattern)
+      ? Plugin.InfoNodePattern.map((v) => String(v || '')).filter(Boolean)
+      : DAO_INFO_NODE_DEFAULT.slice()
     return {
       autoStartup: Plugin.AutoStartup === true,
       metric,
@@ -167,6 +209,7 @@ export default (Plugin) => {
       policy,
       exclude,
       ignorePinGroups,
+      infoNodePatterns,
       includeUDP: !!Plugin.IncludeUDP,
       maxDomains: toNumber(Plugin.MaxDomains, 2000, 50, 20000),
       logRetention: toNumber(Plugin.LogRetention, 2000, 100, 20000),
@@ -272,6 +315,19 @@ export default (Plugin) => {
     return false
   }
 
+  /** 信息节点（剩余流量/套餐到期等）能返回 204，必须在候选层显式排除 */
+  const isInfoNode = (tag) => {
+    const patterns = readConfig().infoNodePatterns
+    for (const pattern of patterns) {
+      try {
+        if (new RegExp(pattern).test(tag)) return true
+      } catch {
+        if (tag.includes(pattern)) return true
+      }
+    }
+    return false
+  }
+
   const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
   // ---------------------------------------------------------------------------
@@ -317,7 +373,7 @@ export default (Plugin) => {
     const group = proxies[groupTag]
     if (!group || !Array.isArray(group.all)) return []
     return closureCached(groupTag, proxies).filter(
-      (tag) => runtime.slots[tag] !== undefined && !isExcludedNode(tag),
+      (tag) => runtime.slots[tag] !== undefined && !isExcludedNode(tag) && !isInfoNode(tag),
     )
   }
 
@@ -431,6 +487,7 @@ export default (Plugin) => {
       await Plugins.MakeDir(BASE_DIR).catch(() => {})
       const payload = {
         version: 2,
+        statsVersion: state.statsVersion,
         savedAt: Date.now(),
         paused: !!state.paused,
         routeHash: state.routeHash,
@@ -440,7 +497,34 @@ export default (Plugin) => {
         nodeHealth: state.nodeHealth,
         nodeStats: state.nodeStats,
       }
-      await Plugins.WriteFile(STATE_TMP, JSON.stringify(payload))
+      let text = JSON.stringify(payload)
+      if (text.length > DAO_MAX_STATE_BYTES) {
+        // 预算超限时只裁剪磁盘副本，避免破坏内存中的证据与映射
+        const trimmed = JSON.parse(text)
+        trimmed.logs = []
+        trimmed.archived = []
+        text = JSON.stringify(trimmed)
+        if (text.length > DAO_MAX_STATE_BYTES) {
+          const entries = Object.values(trimmed.domains || {}).sort(
+            (a, b) => (a?.lastSeenAt || 0) - (b?.lastSeenAt || 0),
+          )
+          for (const entry of entries) {
+            if (text.length <= DAO_MAX_STATE_BYTES) break
+            if (!entry) continue
+            entry.results = []
+            entry.nodeAvailability = {}
+            entry.feasible = []
+            if (entry.chosen) entry.lastChosen = entry.chosen
+            entry.chosen = null
+            entry.verification = null
+            entry.status = 'stale'
+            entry.expiresAt = 0
+            text = JSON.stringify(trimmed)
+          }
+        }
+        log('warn', `状态文件超过 ${Math.round(DAO_MAX_STATE_BYTES / 1024 / 1024)}MB，已裁剪日志和旧条目结果后保存`)
+      }
+      await Plugins.WriteFile(STATE_TMP, text)
       if (await Plugins.FileExists(STATE_FILE)) {
         await Plugins.MoveFile(STATE_FILE, STATE_BAK).catch(() => {})
       }
@@ -477,6 +561,14 @@ export default (Plugin) => {
       retryAt: 0,
       reason: '已从旧版缓存迁移，等待重新计算',
       failCount: 0,
+      nodeAvailability: raw.nodeAvailability && typeof raw.nodeAvailability === 'object' ? raw.nodeAvailability : {},
+      feasible: Array.isArray(raw.feasible) ? raw.feasible.slice(0, DAO_MAX_FEASIBLE) : [],
+      verification: raw.verification && typeof raw.verification === 'object' ? raw.verification : null,
+      availability: raw.availability && typeof raw.availability === 'object' ? raw.availability : null,
+      lastChosen: raw.lastChosen || null,
+      unavailableReason: raw.unavailableReason || '',
+      groupId: raw.groupId || null,
+      groupLocked: !!raw.groupLocked,
     }
     // v1 的「最近出站组」语义已废弃，迁移后统一按规则目标出站重新计算
     entry.scope.candidateGroup = entry.scope.outbound || entry.scope.candidateGroup || ''
@@ -488,11 +580,148 @@ export default (Plugin) => {
     return entry
   }
 
+  const ttlForEvidence = (failureClass, confidence) => {
+    if (failureClass === 'ok') return DAO_AVAILABILITY_TTL_MS
+    if (failureClass === 'blocked') {
+      return confidence === 'high' ? DAO_BLOCKED_HIGH_TTL_MS : DAO_BLOCKED_MEDIUM_TTL_MS
+    }
+    if (failureClass === 'ambiguous' || failureClass === 'auth_required') return DAO_AMBIGUOUS_TTL_MS
+    if (failureClass === 'not_found') return DAO_NOT_FOUND_TTL_MS
+    if (failureClass === 'server_error') return DAO_SERVER_ERROR_TTL_MS
+    if (failureClass === 'network_error') return DAO_NETWORK_TTL_MS
+    return DAO_UNKNOWN_TTL_MS
+  }
+
+  const makeEvidence = (failureClass, confidence, source, status, reason, at = Date.now()) => ({
+    class: failureClass,
+    confidence,
+    source,
+    status: Number(status) || 0,
+    reason: String(reason || ''),
+    at,
+    expiresAt: at + ttlForEvidence(failureClass, confidence),
+  })
+
+  const legacyEvidenceFromRow = (row, entry, now) => {
+    const status = Number(row?.status) || 0
+    const error = String(row?.error || '')
+    const at = Number(row?.at) || Number(entry?.updatedAt) || now
+    if (status === 200 || status === 206) return makeEvidence('ok', 'medium', 'quality_probe', status, 'legacy_http_ok', at)
+    if (status === 403 || status === 451) return makeEvidence('ambiguous', 'low', 'root_probe', status, 'legacy_root_blocked', at)
+    if (status === 401) return makeEvidence('auth_required', 'medium', 'root_probe', status, 'legacy_auth_required', at)
+    if (status === 404 || status === 410) return makeEvidence('not_found', 'medium', 'root_probe', status, 'legacy_not_found', at)
+    if (status === 429) return makeEvidence('server_error', 'medium', 'root_probe', status, 'legacy_rate_limited', at)
+    if (status >= 500) return makeEvidence('server_error', 'medium', 'root_probe', status, 'legacy_server_error', at)
+    if (status === 407) return makeEvidence('local_error', 'high', 'root_probe', status, 'legacy_local_error', at)
+    if (status === 0 && /timeout|timed out|tls|x509|dial|connect|reset|eof|refused|unreachable|network/i.test(error)) {
+      return makeEvidence('network_error', 'medium', 'root_probe', 0, 'legacy_network_error', at)
+    }
+    return makeEvidence('unknown', 'low', 'root_probe', status, 'legacy_unknown', at)
+  }
+
+  /** 旧版结果迁移：完全忽略 row.ok，只按 status 重新推断；没有 200/206 证据的映射会被撤销 */
+  const migrateEntryAvailability = (entry, now) => {
+    const evidence = {}
+    const feasible = []
+    const counts = {
+      ok: 0,
+      blocked: 0,
+      ambiguous: 0,
+      auth_required: 0,
+      not_found: 0,
+      server_error: 0,
+      network_error: 0,
+      unknown: 0,
+      local_error: 0,
+    }
+    const rows = Array.isArray(entry.results) ? entry.results : []
+    for (const row of rows) {
+      if (!row?.node) continue
+      const ev = legacyEvidenceFromRow(row, entry, now)
+      evidence[row.node] = ev
+      counts[ev.class] = (counts[ev.class] || 0) + 1
+      if (ev.class === 'ok') {
+        feasible.push({
+          node: row.node,
+          delay: Number.isFinite(Number(row.delay)) && Number(row.delay) > 0 ? Number(row.delay) : null,
+          speedKbps: Number(row.speedKbps) || 0,
+          at: ev.at,
+        })
+      }
+    }
+    feasible.sort(
+      (a, b) =>
+        (b.speedKbps || 0) - (a.speedKbps || 0) ||
+        (a.delay || 1e9) - (b.delay || 1e9),
+    )
+    entry.nodeAvailability = evidence
+    entry.feasible = feasible.slice(0, DAO_MAX_FEASIBLE)
+    entry.availability = counts
+    const oldChosen = entry.chosen
+    const verification = oldChosen ? evidence[oldChosen] : null
+    if (oldChosen && verification?.class === 'ok') {
+      entry.lastChosen = entry.lastChosen || oldChosen
+      entry.verification = verification
+      entry.status = 'active'
+      entry.expiresAt = Math.min(
+        Number(entry.expiresAt) || now + DAO_AVAILABILITY_TTL_MS,
+        verification.expiresAt,
+      )
+      entry.reason = '已迁移可用性证据'
+      return { kept: true, revoked: false }
+    }
+    entry.lastChosen = entry.lastChosen || oldChosen || null
+    entry.chosen = null
+    entry.verification = null
+    entry.status = 'stale'
+    entry.expiresAt = 0
+    entry.retryAt = 0
+    entry.reason = oldChosen
+      ? '可用性未验证，已撤销旧映射（v2.1.0 迁移）'
+      : entry.reason || ''
+    entry.unavailableReason = oldChosen ? 'insufficient-evidence' : entry.unavailableReason || ''
+    return { kept: false, revoked: !!oldChosen }
+  }
+
+  const migrateAvailabilityState = () => {
+    const now = Date.now()
+    let cleared = 0
+    let kept = 0
+    let revoked = 0
+    for (const stats of Object.values(state.nodeStats)) {
+      if (!stats || typeof stats !== 'object') continue
+      if (Number(stats.openUntil) > 0) {
+        stats.legacyOpenUntil = Number(stats.openUntil) || 0
+        cleared++
+      }
+      if (Number(stats.fails) > 0) stats.legacyFails = Number(stats.fails) || 0
+      stats.openUntil = 0
+      stats.fails = 0
+      stats.v = DAO_STATS_VERSION
+      stats.updatedAt = now
+    }
+    for (const entry of Object.values(state.domains)) {
+      if (!entry || typeof entry !== 'object') continue
+      if (!entry.chosen && entry.status !== 'active' && !Array.isArray(entry.results)) continue
+      const result = migrateEntryAvailability(entry, now)
+      if (result.kept) kept++
+      if (result.revoked) revoked++
+    }
+    state.statsVersion = DAO_STATS_VERSION
+    if (cleared || kept || revoked) {
+      log(
+        'info',
+        `可用性模型迁移完成：清理 ${cleared} 个节点熔断，保留 ${kept} 个有 200/206 证据的映射，撤销 ${revoked} 个无证据映射`,
+      )
+    }
+  }
+
   const applyLoadedState = (raw) => {
     if (!raw || typeof raw !== 'object') return
     runtime.stateLoadedFromFile = true
     state.paused = !!raw.paused
     state.routeHash = typeof raw.routeHash === 'string' ? raw.routeHash : ''
+    state.statsVersion = Number(raw.statsVersion) || 0
     const domains = raw.domains && typeof raw.domains === 'object' ? raw.domains : {}
     if (raw.version === 2) {
       for (const [domain, entry] of Object.entries(domains)) {
@@ -503,6 +732,13 @@ export default (Plugin) => {
         entry.appliedAt = null
         entry.refreshing = false
         entry.validatedAt = 0
+        entry.nodeAvailability =
+          entry.nodeAvailability && typeof entry.nodeAvailability === 'object' ? entry.nodeAvailability : {}
+        entry.feasible = Array.isArray(entry.feasible) ? entry.feasible.slice(0, DAO_MAX_FEASIBLE) : []
+        entry.verification = entry.verification && typeof entry.verification === 'object' ? entry.verification : null
+        entry.availability = entry.availability && typeof entry.availability === 'object' ? entry.availability : null
+        entry.lastChosen = entry.lastChosen || null
+        entry.unavailableReason = entry.unavailableReason || ''
         if (Array.isArray(entry.results) && entry.results.length > DAO_MAX_RESULTS) {
           entry.results = entry.results.slice(0, DAO_MAX_RESULTS)
         }
@@ -522,9 +758,13 @@ export default (Plugin) => {
       if (Object.keys(domains).length) {
         log('info', `已迁移 ${Object.keys(domains).length} 条旧版缓存，将在下次访问时重新计算`)
       }
+      state.statsVersion = DAO_STATS_VERSION
     }
     if (Array.isArray(raw.logs)) state.logs.splice(0, state.logs.length, ...raw.logs.slice(0, 2000))
     if (Array.isArray(raw.archived)) state.archived.splice(0, state.archived.length, ...raw.archived.slice(0, 300))
+    if (raw.version === 2 && state.statsVersion < DAO_STATS_VERSION) {
+      migrateAvailabilityState()
+    }
   }
 
   const loadState = async () => {
@@ -689,23 +929,30 @@ export default (Plugin) => {
     return !!stats && Number(stats.openUntil) > Date.now()
   }
 
-  const recordNodeResult = (node, ok) => {
+  const recordTransportResult = (node, ok, failureClass = '') => {
     const now = Date.now()
     let stats = state.nodeStats[node]
     if (!stats) {
-      stats = { fails: 0, lastFailAt: 0, okAt: 0, openUntil: 0 }
+      stats = { fails: 0, lastFailAt: 0, okAt: 0, openUntil: 0, v: DAO_STATS_VERSION }
       state.nodeStats[node] = stats
     }
+    stats.v = DAO_STATS_VERSION
+    stats.updatedAt = now
     if (ok) {
       stats.fails = 0
       stats.okAt = now
       stats.openUntil = 0
+      stats.lastClass = 'transport_ok'
+      stats.lastSource = 'health_probe'
       return
     }
-    if (now - (stats.lastFailAt || 0) > 5 * 60 * 1000) stats.fails = 0
+    stats.lastClass = failureClass || 'unknown'
+    stats.lastSource = 'health_probe'
+    // 只有中性健康探测的传输失败才允许升级为全局熔断；非 204 只是状态不匹配
+    if (failureClass !== 'network_error') return
     stats.fails = (stats.fails || 0) + 1
     stats.lastFailAt = now
-    if (stats.fails >= 3) stats.openUntil = now + 10 * 60 * 1000
+    if (stats.fails >= 3) stats.openUntil = now + DAO_GLOBAL_OPEN_MS
   }
 
   const runLatencyTests = async (candidates, testUrl, settings) => {
@@ -724,9 +971,16 @@ export default (Plugin) => {
           latencyOk: !!result.ok,
           delay: result.ok ? result.delay : null,
           error: result.ok ? '' : result.error,
+          failureClass: result.ok ? 'reachable' : 'unknown',
+          confidence: 'low',
+          source: 'delay_probe',
           at: Date.now(),
         }
-        recordNodeResult(node, !!result.ok)
+        if (!result.ok) {
+          const classified = classifyDelayError(result.error)
+          rows[index].failureClass = classified.failureClass
+          rows[index].reason = classified.reason
+        }
       },
     )
     return rows.filter(Boolean)
@@ -769,6 +1023,7 @@ export default (Plugin) => {
     let progressBytes = 0
     let firstByteAt = 0
     let cancelled = ''
+    let hardTimedOut = false
     let errorText = ''
     let status = 0
 
@@ -784,6 +1039,7 @@ export default (Plugin) => {
     const hardTimeout = new Promise((_, reject) => {
       hardTimer = setTimeout(() => {
         cancelled = cancelled || 'hard-timeout'
+        hardTimedOut = true
         try {
           Plugins.HttpCancel(cancelId)
         } catch {}
@@ -844,24 +1100,205 @@ export default (Plugin) => {
     }
 
     const statusOk = status === 200 || status === 206
-    // 只有我们主动取消（达到采样时长/大小上限）才接受 status=0 的部分数据
-    const transportOk = status === 0 && !!cancelled
-    const ok = bytes >= DAO_MIN_BYTES && (statusOk || transportOk)
+    // availabilityOk 只认明确的 2xx；status=0 即使收到部分数据也不等于可用
+    const availabilityOk = statusOk
+    const sampleOk = statusOk && bytes >= DAO_MIN_BYTES && !hardTimedOut
     return {
-      ok,
+      ok: sampleOk,
+      availabilityOk,
+      sampleOk,
       status,
       bytes,
       elapsedMs,
       ttfbMs: firstByteAt ? firstByteAt - started : null,
       speedKbps: bytes / 1024 / (elapsedMs / 1000),
       truncated: cancelled === 'cap' || cancelled === 'time',
-      error: ok ? '' : errorText || `HTTP ${status}` || '数据量不足',
+      cancelled,
+      hardTimeout: hardTimedOut,
+      error: availabilityOk && !sampleOk ? '数据量不足' : errorText || (status ? `HTTP ${status}` : ''),
     }
   }
 
+  const isNetworkErrorText = (text) =>
+    /timeout|timed out|tls|x509|dial|connect|reset|eof|refused|unreachable|network|socket/i.test(
+      String(text || ''),
+    )
+
+  /**
+   * 统一分类器：HTTP 状态优先，错误文本只用于无状态码的传输失败。
+   * 根路径 403 默认 ambiguous；只有真实资源 403 或受控对照才升级 blocked。
+   */
+  const classifyResult = ({
+    source = 'root_probe',
+    status = 0,
+    error = '',
+    cancelled = '',
+    sampleOk = false,
+    expect204 = false,
+  } = {}) => {
+    const st = Number(status) || 0
+    const text = String(error || '')
+    if (expect204) {
+      if (st === 204) {
+        return { failureClass: 'transport_ok', confidence: 'high', source: 'health_probe', status: st, reason: 'health_204' }
+      }
+      if (st === 0) {
+        return {
+          failureClass: 'network_error',
+          confidence: 'high',
+          source: 'health_probe',
+          status: 0,
+          reason: isNetworkErrorText(text) ? 'health_network_error' : 'health_empty',
+        }
+      }
+      return { failureClass: 'status_mismatch', confidence: 'medium', source: 'health_probe', status: st, reason: 'health_status_mismatch' }
+    }
+    if (st === 200 || st === 206) {
+      return {
+        failureClass: 'ok',
+        confidence: source === 'extension_real' ? 'high' : 'medium',
+        source,
+        status: st,
+        reason: sampleOk ? 'http_ok_sample' : 'http_ok',
+      }
+    }
+    if (st === 403 || st === 451) {
+      if (source === 'extension_real') {
+        return { failureClass: 'blocked', confidence: 'high', source, status: st, reason: 'real_resource_blocked' }
+      }
+      return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'root_probe_blocked' }
+    }
+    if (st === 401) {
+      return { failureClass: 'auth_required', confidence: 'medium', source, status: st, reason: 'auth_required' }
+    }
+    if (st === 404 || st === 410) {
+      return { failureClass: 'not_found', confidence: 'medium', source, status: st, reason: 'not_found' }
+    }
+    if (st === 429) {
+      return { failureClass: 'server_error', confidence: 'medium', source, status: st, reason: 'rate_limited' }
+    }
+    if (st >= 500) {
+      return { failureClass: 'server_error', confidence: 'medium', source, status: st, reason: 'server_error' }
+    }
+    if (st === 407) {
+      return { failureClass: 'local_error', confidence: 'high', source, status: st, reason: 'local_error' }
+    }
+    if (st === 204) {
+      return { failureClass: 'unknown', confidence: 'low', source, status: st, reason: 'http_204' }
+    }
+    if (st >= 300 && st < 400) {
+      return { failureClass: 'unknown', confidence: 'low', source, status: st, reason: 'redirect_not_followed' }
+    }
+    if (st === 0) {
+      if (isNetworkErrorText(text)) {
+        return {
+          failureClass: 'network_error',
+          confidence: source === 'health_probe' ? 'high' : 'medium',
+          source,
+          status: 0,
+          reason: 'network_error',
+        }
+      }
+      if (cancelled) {
+        return { failureClass: 'unknown', confidence: 'low', source, status: 0, reason: `cancelled_${cancelled}` }
+      }
+      return { failureClass: 'unknown', confidence: 'low', source, status: 0, reason: 'empty_response' }
+    }
+    return { failureClass: 'unknown', confidence: 'low', source, status: st, reason: 'unclassified' }
+  }
+
+  const classifyDelayError = (error) => {
+    const text = String(error || '')
+    if (/403|401|407|451/.test(text)) {
+      return { failureClass: 'ambiguous', confidence: 'low', reason: 'delay_auth_or_block' }
+    }
+    if (isNetworkErrorText(text)) {
+      return { failureClass: 'network_error', confidence: 'low', reason: 'delay_network_error' }
+    }
+    return { failureClass: 'unknown', confidence: 'low', reason: 'delay_unknown' }
+  }
+
+  const evidenceFresh = (ev, now = Date.now()) =>
+    !!ev && Number(ev.expiresAt) > now && String(ev.class || '') !== ''
+
+  /** 同节点证据合并：新鲜负面证据优先；置信度高者优先；同置信度取最新 */
+  const mergeEvidence = (oldEv, newEv) => {
+    if (!oldEv) return newEv
+    if (!newEv) return oldEv
+    if (!evidenceFresh(oldEv)) return newEv
+    if (String(newEv.class) === 'local_error') return oldEv
+    if (newEv.class === 'blocked' && newEv.confidence !== 'low' && Number(newEv.at) >= Number(oldEv.at)) {
+      return newEv
+    }
+    if (oldEv.class === 'blocked' && oldEv.confidence !== 'low' && Number(oldEv.at) > Number(newEv.at)) {
+      return oldEv
+    }
+    const nr = DAO_CONFIDENCE_RANK[newEv.confidence] || 0
+    const or = DAO_CONFIDENCE_RANK[oldEv.confidence] || 0
+    if (nr !== or) return nr > or ? newEv : oldEv
+    const ns = DAO_SOURCE_RANK[newEv.source] || 0
+    const os = DAO_SOURCE_RANK[oldEv.source] || 0
+    if (ns !== os) return ns > os ? newEv : oldEv
+    return Number(newEv.at) >= Number(oldEv.at) ? newEv : oldEv
+  }
+
+  const recordHostEvidence = (map, node, ev) => {
+    if (!node || !ev) return
+    if (ev.class === 'local_error' || ev.class === 'transport_ok' || ev.class === 'status_mismatch') return
+    map[node] = mergeEvidence(map[node], ev)
+  }
+
+  /** 受控对照：同轮同 host 有节点 2xx 时，其他节点的根路径 403 才升级为 blocked/中 */
+  const upgradeControlledBlock = (ev, hasOkNode) => {
+    if (!hasOkNode || !ev) return ev
+    if (ev.class !== 'ambiguous') return ev
+    if (ev.status !== 403 && ev.status !== 451) return ev
+    return makeEvidence('blocked', 'medium', ev.source, ev.status, 'controlled_block', ev.at)
+  }
+
+  const pruneEvidence = (map, candidates, now = Date.now()) => {
+    const out = {}
+    const tags = new Set(candidates || [])
+    for (const [node, ev] of Object.entries(map || {})) {
+      if (!tags.has(node)) continue
+      if (!evidenceFresh(ev, now)) continue
+      out[node] = ev
+    }
+    return out
+  }
+
+  const countEvidence = (map, candidates, now = Date.now()) => {
+    const counts = {
+      ok: 0,
+      blocked: 0,
+      ambiguous: 0,
+      auth_required: 0,
+      not_found: 0,
+      server_error: 0,
+      network_error: 0,
+      unknown: 0,
+      local_error: 0,
+      rate_limited: 0,
+    }
+    for (const node of candidates || []) {
+      const ev = map?.[node]
+      if (!evidenceFresh(ev, now)) {
+        counts.unknown++
+        continue
+      }
+      counts[ev.class] = (counts[ev.class] || 0) + 1
+      if (ev.reason === 'rate_limited') counts.rate_limited++
+    }
+    return counts
+  }
+
+
   const healthFresh = (node, now) => {
     const item = state.nodeHealth[node]
-    return !!item && now - Number(item.at || 0) < 10 * 60 * 1000
+    if (!item) return false
+    const age = now - Number(item.at || 0)
+    if (item.ok) return age < DAO_HEALTH_TTL_MS
+    return age < DAO_HEALTH_RETRY_MS
   }
 
   /** 中立的 204 健康探测：信息节点/非代理节点通常无法返回 204 */
@@ -887,9 +1324,29 @@ export default (Plugin) => {
               maxKB: 64,
               expect204: true,
             })
-            state.nodeHealth[node] = { ok: !!result.ok, status: result.status || 0, at: Date.now() }
+            const classified = classifyResult({
+              source: 'health_probe',
+              status: result.status,
+              error: result.error,
+              expect204: true,
+            })
+            state.nodeHealth[node] = {
+              ok: !!result.ok,
+              status: result.status || 0,
+              at: Date.now(),
+              class: classified.failureClass,
+              reason: classified.reason,
+            }
+            recordTransportResult(node, !!result.ok, classified.failureClass)
           } catch (error) {
-            state.nodeHealth[node] = { ok: false, status: 0, at: Date.now(), error: String(error?.message || error) }
+            state.nodeHealth[node] = {
+              ok: false,
+              status: 0,
+              at: Date.now(),
+              class: 'network_error',
+              reason: String(error?.message || error),
+            }
+            recordTransportResult(node, false, 'network_error')
           } finally {
             runtime.healthInflight.delete(node)
           }
@@ -903,16 +1360,81 @@ export default (Plugin) => {
     return new Set(okTags)
   }
 
+  /** 全候选廉价状态探测：任何指标都先执行，避免只测延迟前 N 导致后面的 200 永远进不了可行集 */
+  const runAvailabilityProbe = async (candidates, testUrl, settings, evidence) => {
+    const rows = new Array(candidates.length)
+    await Plugins.asyncPool(
+      Math.min(8, Math.max(1, settings.latencyConcurrency)),
+      candidates.map((node, index) => ({ node, index })),
+      async ({ node, index }) => {
+        let result
+        try {
+          result = await downloadOnce({
+            node,
+            testUrl,
+            settings,
+            sampleMs: DAO_PROBE_SAMPLE_MS,
+            maxKB: DAO_PROBE_MAX_KB,
+          })
+        } catch (error) {
+          result = {
+            status: 0,
+            bytes: 0,
+            elapsedMs: 0,
+            ttfbMs: null,
+            speedKbps: 0,
+            cancelled: '',
+            hardTimeout: false,
+            availabilityOk: false,
+            sampleOk: false,
+            error: String(error?.message || error),
+          }
+        }
+        const classified = classifyResult({
+          source: 'root_probe',
+          status: result.status,
+          error: result.error,
+          cancelled: result.cancelled,
+          sampleOk: result.sampleOk,
+        })
+        rows[index] = {
+          node,
+          ...result,
+          ...classified,
+          at: Date.now(),
+        }
+      },
+    )
+    const valid = rows.filter(Boolean)
+    const hasOkNode = valid.some((row) => row.failureClass === 'ok')
+    for (const row of valid) {
+      let ev = makeEvidence(
+        row.failureClass,
+        row.confidence,
+        row.source,
+        row.status,
+        row.reason,
+        row.at,
+      )
+      ev = upgradeControlledBlock(ev, hasOkNode)
+      recordHostEvidence(evidence, row.node, ev)
+      row.failureClass = ev.class
+      row.confidence = ev.confidence
+      row.reason = ev.reason
+    }
+    return valid
+  }
+
   const scoreOf = (metric, row) => {
+    const available = row.availabilityOk === true || row.failureClass === 'ok'
+    if (!available) return -Infinity
     if (metric === 'Latency') {
       return row.latencyOk && Number(row.delay) > 0 ? 1e6 - Number(row.delay) : -Infinity
     }
-    if (row.downloadOk && Number(row.speedKbps) > 0) {
-      const delay = Number(row.delay) || 0
-      if (metric === 'Quality') return Number(row.speedKbps)
-      return Number(row.speedKbps) / (1 + delay / 200)
-    }
-    return -Infinity
+    if (!row.sampleOk || !(Number(row.speedKbps) > 0)) return -Infinity
+    const delay = Number(row.delay) || 0
+    if (metric === 'Quality') return Number(row.speedKbps)
+    return Number(row.speedKbps) / (1 + delay / 200)
   }
 
   /** 带滞回的选优：挑战者必须有明显优势才替换当前节点 */
@@ -938,82 +1460,262 @@ export default (Plugin) => {
     return { best: current.row, kept: true }
   }
 
-  const runQualityTests = async (candidates, latencyRows, testUrl, settings, incumbent) => {
+  const runQualityTests = async (
+    domain,
+    candidates,
+    latencyRows,
+    testUrl,
+    settings,
+    incumbent,
+    evidence,
+    previousFeasible,
+  ) => {
     const delayMap = new Map(latencyRows.map((row) => [row.node, row.delay]))
-    const alive = latencyRows
-      .filter((row) => row.latencyOk)
-      .sort((a, b) => (a.delay || 1e9) - (b.delay || 1e9))
-      .map((row) => row.node)
-    if (!alive.length) return new Map()
+    const okNodes = candidates.filter((node) => evidenceFresh(evidence?.[node]) && evidence[node].class === 'ok')
+    if (!okNodes.length) return new Map()
+    okNodes.sort((a, b) => (delayMap.get(a) || 1e9) - (delayMap.get(b) || 1e9))
 
-    let pool = alive
-    if (settings.qualityPreFilterMax > 0) {
-      pool = alive.slice(0, settings.qualityPreFilterMax)
+    let pool = settings.qualityPreFilterMax > 0 ? okNodes.slice(0, settings.qualityPreFilterMax) : okNodes.slice()
+    const extras = []
+    const previousTags = (previousFeasible || [])
+      .map((item) => (typeof item === 'string' ? item : item?.node))
+      .filter(Boolean)
+    for (const node of [incumbent, ...previousTags]) {
+      if (node && okNodes.includes(node) && !pool.includes(node) && !extras.includes(node)) extras.push(node)
     }
-    const extra = [incumbent, ...pool].filter(
-      (node, index, list) =>
-        node && list.indexOf(node) === index && !pool.includes(node) && runtime.slots[node] !== undefined,
-    )
-    pool = [...pool, ...extra]
+    const remaining = okNodes.filter((node) => !pool.includes(node) && !extras.includes(node))
+    if (settings.qualityPreFilterMax > 0 && remaining.length) {
+      const take = Math.min(settings.qualityPreFilterMax, remaining.length)
+      const start = runtime.qualityCursor++ % remaining.length
+      for (let i = 0; i < take; i++) {
+        const node = remaining[(start + i) % remaining.length]
+        if (!extras.includes(node)) extras.push(node)
+      }
+    }
+    pool = [...new Set([...pool, ...extras])]
+    if (!pool.length) return new Map()
 
+    const hasOkNode = okNodes.length > 0
     const results = new Map()
     for (const node of pool) {
       if (runtime.stopRequested) break
-      const result = await downloadOnce({
-        node,
-        testUrl,
-        settings,
-        sampleMs: settings.qualitySampleMs,
-        maxKB: settings.qualityMaxKB,
+      let result
+      try {
+        result = await downloadOnce({
+          node,
+          testUrl,
+          settings,
+          sampleMs: settings.qualitySampleMs,
+          maxKB: settings.qualityMaxKB,
+        })
+      } catch (error) {
+        result = {
+          status: 0,
+          bytes: 0,
+          elapsedMs: 0,
+          ttfbMs: null,
+          speedKbps: 0,
+          cancelled: '',
+          hardTimeout: false,
+          availabilityOk: false,
+          sampleOk: false,
+          truncated: false,
+          error: String(error?.message || error),
+        }
+      }
+      const classified = classifyResult({
+        source: 'quality_probe',
+        status: result.status,
+        error: result.error,
+        cancelled: result.cancelled,
+        sampleOk: result.sampleOk,
       })
+      let ev = makeEvidence(
+        classified.failureClass,
+        classified.confidence,
+        classified.source,
+        result.status,
+        classified.reason,
+        Date.now(),
+      )
+      ev = upgradeControlledBlock(ev, hasOkNode)
+      recordHostEvidence(evidence, node, ev)
       results.set(node, {
         node,
-        downloadOk: !!result.ok,
+        availabilityOk: !!result.availabilityOk,
+        sampleOk: !!result.sampleOk,
+        downloadOk: !!result.sampleOk,
         bytes: result.bytes || 0,
         elapsedMs: result.elapsedMs || 0,
         ttfbMs: result.ttfbMs ?? null,
         speedKbps: result.speedKbps || 0,
         status: result.status || 0,
         truncated: !!result.truncated,
+        failureClass: ev.class,
+        confidence: ev.confidence,
+        source: ev.source,
+        reason: ev.reason,
         error: result.error || '',
-        at: Date.now(),
+        at: ev.at,
         samples: 1,
       })
-      recordNodeResult(node, !!result.ok)
     }
-
+    if (runtime.verbose) log('debug', `质量测速 ${domain}：${pool.length} 个样本`)
     return results
   }
 
-  const mergeRows = (latencyRows, qualityMap) =>
-    latencyRows
-      .map((row) => {
-        const quality = qualityMap.get(row.node)
-        const merged = {
-          node: row.node,
-          latencyOk: !!row.latencyOk,
-          delay: row.delay,
-          downloadOk: !!quality?.downloadOk,
-          bytes: quality?.bytes || 0,
-          elapsedMs: quality?.elapsedMs || 0,
-          ttfbMs: quality?.ttfbMs ?? null,
-          speedKbps: quality?.speedKbps || 0,
-          status: quality?.status || 0,
-          truncated: !!quality?.truncated,
-          samples: quality?.samples || 0,
-          error: quality?.downloadOk ? '' : quality?.error || row.error || '',
-          at: Date.now(),
-        }
-        merged.ok =
-          row.latencyOk || (quality?.downloadOk && (row.delay === null || Number(row.delay) > 0))
-        merged.score = scoreOf(readConfig().metric, merged)
-        return merged
-      })
-      .sort((a, b) => (b.score === -Infinity ? -1e15 : b.score) - (a.score === -Infinity ? -1e15 : a.score))
+  const mergeRows = (probeRows, latencyRows, qualityMap, metric) => {
+    const probeMap = new Map((probeRows || []).map((row) => [row.node, row]))
+    const latencyMap = new Map((latencyRows || []).map((row) => [row.node, row]))
+    const nodes = new Set([
+      ...probeMap.keys(),
+      ...latencyMap.keys(),
+      ...(qualityMap ? qualityMap.keys() : []),
+    ])
+    const rows = [...nodes].map((node) => {
+      const probe = probeMap.get(node)
+      const latency = latencyMap.get(node)
+      const quality = qualityMap?.get(node)
+      const failureClass = quality?.failureClass || probe?.failureClass || 'unknown'
+      const confidence = quality?.confidence || probe?.confidence || 'low'
+      const source = quality?.source || probe?.source || 'root_probe'
+      const status = quality ? Number(quality.status) || 0 : Number(probe?.status) || 0
+      const merged = {
+        node,
+        latencyOk: !!latency?.latencyOk,
+        delay: latency?.delay ?? null,
+        availabilityOk: !!(quality?.availabilityOk || probe?.availabilityOk),
+        sampleOk: !!quality?.sampleOk,
+        downloadOk: !!quality?.sampleOk,
+        bytes: quality?.bytes || probe?.bytes || 0,
+        elapsedMs: quality?.elapsedMs || probe?.elapsedMs || 0,
+        ttfbMs: quality?.ttfbMs ?? probe?.ttfbMs ?? null,
+        speedKbps: quality?.speedKbps || 0,
+        status,
+        truncated: !!quality?.truncated,
+        samples: quality ? 1 : 0,
+        failureClass,
+        confidence,
+        source,
+        reason: quality?.reason || probe?.reason || '',
+        error: quality?.error || probe?.error || latency?.error || '',
+        at: Math.max(Number(probe?.at) || 0, Number(quality?.at) || 0, Number(latency?.at) || 0),
+      }
+      merged.score = scoreOf(metric, merged)
+      return merged
+    })
+    return rows.sort((a, b) => {
+      const as = Number.isFinite(a.score) ? a.score : -Infinity
+      const bs = Number.isFinite(b.score) ? b.score : -Infinity
+      return bs - as
+    })
+  }
 
   // ---------------------------------------------------------------------------
   // 计算队列
   // ---------------------------------------------------------------------------
+
+  const computeFeasible = ({ rows, evidence, candidates, metric, incumbent, previous }) => {
+    const now = Date.now()
+    const counts = countEvidence(evidence, candidates, now)
+    const feasibleTags = (candidates || []).filter(
+      (node) => evidenceFresh(evidence?.[node], now) && evidence[node].class === 'ok',
+    )
+    const rowMap = new Map((rows || []).map((row) => [row.node, row]))
+    const feasibleRows = feasibleTags.map((node) => {
+      const row = rowMap.get(node)
+      if (row) return row
+      const ev = evidence[node]
+      return {
+        node,
+        latencyOk: false,
+        delay: null,
+        availabilityOk: true,
+        sampleOk: false,
+        downloadOk: false,
+        bytes: 0,
+        elapsedMs: 0,
+        ttfbMs: null,
+        speedKbps: 0,
+        status: ev.status || 0,
+        truncated: false,
+        samples: 0,
+        failureClass: 'ok',
+        confidence: ev.confidence,
+        source: ev.source,
+        reason: 'evidence_only',
+        error: '',
+        at: ev.at,
+        score: -Infinity,
+      }
+    })
+
+    let best = null
+    let kept = false
+    const scored = feasibleRows.filter((row) => Number.isFinite(scoreOf(metric, row)))
+    if (scored.length) {
+      const result = chooseBest(metric, feasibleRows, incumbent)
+      best = result.best
+      kept = result.kept
+    } else if (
+      incumbent &&
+      feasibleTags.includes(incumbent) &&
+      previous?.chosen === incumbent &&
+      previous?.nodeAvailability?.[incumbent]?.class === 'ok' &&
+      Number(previous.nodeAvailability[incumbent].expiresAt) > now
+    ) {
+      // 本轮没有有效样本，但 incumbent 仍有新鲜 ok 证据：保持，不把不可评分节点硬塞进来
+      const prevRow = (previous.results || []).find((row) => row.node === incumbent) || {}
+      const prevEv = previous.nodeAvailability[incumbent]
+      best = {
+        node: incumbent,
+        latencyOk: !!prevRow.latencyOk,
+        delay: prevRow.delay ?? null,
+        availabilityOk: true,
+        sampleOk: !!prevRow.sampleOk,
+        downloadOk: !!prevRow.sampleOk,
+        bytes: prevRow.bytes || 0,
+        elapsedMs: prevRow.elapsedMs || 0,
+        ttfbMs: prevRow.ttfbMs ?? null,
+        speedKbps: prevRow.speedKbps || 0,
+        status: prevEv.status || 0,
+        truncated: false,
+        samples: prevRow.samples || 0,
+        failureClass: 'ok',
+        confidence: prevEv.confidence || 'medium',
+        source: prevEv.source || 'root_probe',
+        reason: 'keep_incumbent_no_sample',
+        error: '',
+        at: prevEv.at || now,
+        score: previous.score ?? null,
+        carried: true,
+      }
+      kept = true
+    }
+
+    if (best && !feasibleTags.includes(best.node)) best = null
+    feasibleRows.sort((a, b) => {
+      const as = Number.isFinite(a.score) ? a.score : -Infinity
+      const bs = Number.isFinite(b.score) ? b.score : -Infinity
+      return bs - as
+    })
+
+    let emptyReason = ''
+    if (!best) {
+      if (!candidates?.length) emptyReason = 'no-candidates'
+      else if (!counts.ok) {
+        if (counts.blocked === candidates.length) emptyReason = 'all-blocked'
+        else if (counts.ambiguous === candidates.length) emptyReason = 'root-probe-ambiguous'
+        else if (counts.not_found === candidates.length) emptyReason = 'root-path-not-found'
+        else if (counts.network_error === candidates.length) emptyReason = 'all-network-error'
+        else if (counts.server_error === candidates.length) {
+          emptyReason = counts.rate_limited > 0 ? 'rate-limited' : 'site-error'
+        } else emptyReason = 'insufficient-evidence'
+      } else emptyReason = 'no-valid-sample'
+    }
+
+    return { best, kept, feasible: feasibleRows, counts, emptyReason }
+  }
 
   const enqueue = (job) => {
     if (!job?.domain) return
@@ -1163,36 +1865,34 @@ export default (Plugin) => {
     } catch (error) {
       log('warn', `健康探测 ${domain} 失败：${error?.message || error}`)
     }
-
-    let pool = candidates.filter((node) => !isNodeOpen(node))
-    if (!pool.length) pool = candidates.slice()
-    if (healthGate) {
-      const healthy = pool.filter((node) => healthGate.has(node))
-      if (healthy.length) pool = healthy
-      else healthFallback = true
-    } else if (candidates.some((node) => state.nodeHealth[node])) {
-      // 已经探测过，但没有任何节点返回 204：记录并回退为全量候选
+    if (!healthGate && candidates.some((node) => state.nodeHealth[node])) {
       healthFallback = true
     }
+    // 健康门控只影响探测顺序，不作为可用性硬过滤：全候选都要做状态探测
+    const ordered = healthGate
+      ? [...candidates].sort(
+          (a, b) => (healthGate.has(b) ? 1 : 0) - (healthGate.has(a) ? 1 : 0),
+        )
+      : candidates.slice()
 
-    if (!pool.length) {
-      if (entry === state.domains[domain]) {
-        entry.refreshing = false
-        entry.status = 'failed'
-        entry.retryAt = Date.now() + 5 * 60 * 1000
-        entry.reason = DAO_SKIP_TEXT['health-failed']
-      }
-      logSkip(domain, 'health-failed')
-      scheduleSave()
-      return
-    }
-
+    const evidence = { ...(previous?.nodeAvailability || {}) }
+    let probeRows = []
     let latencyRows = []
     let qualityMap = new Map()
     try {
-      latencyRows = await runLatencyTests(pool, testUrl, settings)
+      probeRows = await runAvailabilityProbe(ordered, testUrl, settings, evidence)
+      latencyRows = await runLatencyTests(candidates, testUrl, settings)
       if (settings.metric !== 'Latency' && !runtime.stopRequested) {
-        qualityMap = await runQualityTests(pool, latencyRows, testUrl, settings, incumbent)
+        qualityMap = await runQualityTests(
+          domain,
+          candidates,
+          latencyRows,
+          testUrl,
+          settings,
+          incumbent,
+          evidence,
+          previous?.feasible,
+        )
       }
     } catch (error) {
       log('error', `测试 ${domain} 失败：${error?.message || error}`)
@@ -1217,74 +1917,109 @@ export default (Plugin) => {
       return
     }
 
-    const rows = mergeRows(latencyRows, qualityMap)
-    let best = chooseBest(settings.metric, rows, incumbent)
-    let reason = ''
+    const mergedEvidence = pruneEvidence(evidence, candidates, Date.now())
+    const rows = mergeRows(probeRows, latencyRows, qualityMap, settings.metric)
+    const result = computeFeasible({
+      rows,
+      evidence: mergedEvidence,
+      candidates,
+      metric: settings.metric,
+      incumbent,
+      previous: entry,
+    })
 
-    if (!best.best && settings.metric !== 'Latency') {
-      // 下载全部失败时退化为延迟选优，避免域名完全没有映射
-      const fallback = chooseBest('Latency', rows, incumbent)
-      if (fallback.best) {
-        best = fallback
-        reason = '下载测速全部失败，已按延迟选择'
-        log('warn', `计算 ${domain}：下载测速全部失败，按延迟选择 ${best.best.node}`)
-      }
-    }
-
+    entry.nodeAvailability = mergedEvidence
     entry.results = rows.slice(0, DAO_MAX_RESULTS)
-    if (best.best && !entry.results.some((row) => row.node === best.best.node)) {
-      entry.results.unshift(best.best)
+    if (result.best && !entry.results.some((row) => row.node === result.best.node)) {
+      entry.results.unshift(result.best)
       if (entry.results.length > DAO_MAX_RESULTS) entry.results.pop()
     }
+    entry.feasible = result.feasible.slice(0, DAO_MAX_FEASIBLE).map((row) => ({
+      node: row.node,
+      delay: row.delay ?? null,
+      speedKbps: Number(row.speedKbps) || 0,
+      sampleOk: !!row.sampleOk,
+      at: Number(row.at) || Date.now(),
+    }))
+    entry.availability = result.counts
     entry.updatedAt = Date.now()
     entry.lastSeenAt = Date.now()
     entry.refreshing = false
 
-    if (!best.best) {
-      if (entry.chosen && runtime.slots[entry.chosen] !== undefined) {
-        entry.status = 'active'
-        entry.expiresAt = Date.now() + Math.min(settings.ttlMs, 5 * 60 * 1000)
-        entry.reason = '本次测试失败，沿用上次节点'
-        log('warn', `计算 ${domain} 失败：所有节点不可用，沿用 ${entry.chosen}`)
-      } else {
-        entry.status = 'failed'
-        entry.expiresAt = 0
-        entry.retryAt = Date.now() + 5 * 60 * 1000
-        entry.reason = '所有候选节点测试失败'
-        log('warn', `计算 ${domain} 失败：所有候选节点不可用`)
-      }
+    if (!result.best) {
+      entry.lastChosen = previous?.chosen || entry.chosen || entry.lastChosen || null
+      entry.chosen = null
+      entry.verification = null
+      entry.status = 'unavailable'
+      entry.expiresAt = 0
+      entry.retryAt = Date.now() + DAO_RETRY_MS
+      entry.score = null
+      entry.unavailableReason = result.emptyReason || 'insufficient-evidence'
+      entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason] || '无可行节点'
+      removeMapping(domain)
+      evictDomains()
+      log(
+        'warn',
+        `未固定 ${domain}：无可行节点（${entry.reason}；ok ${result.counts.ok}/${candidates.length}，blocked ${result.counts.blocked}，ambiguous ${result.counts.ambiguous}，unknown ${result.counts.unknown}）`,
+      )
       scheduleSave()
       return
     }
 
-    if (runtime.slots[best.best.node] === undefined) {
+    if (runtime.slots[result.best.node] === undefined) {
+      if (entry.chosen) entry.lastChosen = entry.lastChosen || entry.chosen
       entry.status = 'stale'
+      entry.chosen = null
+      entry.verification = null
       entry.expiresAt = 0
       entry.reason = '选中的节点已不在当前配置中'
       removeMapping(domain)
-      log('warn', `计算完成但节点 ${best.best.node} 已不存在，丢弃 ${domain} 的结果`)
+      log('warn', `计算完成但节点 ${result.best.node} 已不存在，丢弃 ${domain} 的结果`)
       scheduleSave()
       return
     }
 
-    entry.chosen = best.best.node
-    entry.score = settings.metric === 'Latency' ? null : Number.isFinite(best.best.score) ? best.best.score : null
+    const verification = mergedEvidence[result.best.node]
+    if (!verification || verification.class !== 'ok') {
+      entry.lastChosen = previous?.chosen || entry.chosen || entry.lastChosen || null
+      entry.chosen = null
+      entry.verification = null
+      entry.status = 'unavailable'
+      entry.expiresAt = 0
+      entry.retryAt = Date.now() + DAO_RETRY_MS
+      entry.unavailableReason = 'insufficient-evidence'
+      entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason]
+      removeMapping(domain)
+      scheduleSave()
+      return
+    }
+
+    entry.chosen = result.best.node
+    entry.lastChosen = previous?.chosen || entry.lastChosen || null
+    entry.verification = verification
+    entry.score =
+      settings.metric === 'Latency'
+        ? null
+        : Number.isFinite(result.best.score)
+          ? result.best.score
+          : null
     entry.status = 'active'
-    entry.expiresAt = Date.now() + settings.ttlMs
+    entry.expiresAt = Math.min(Date.now() + settings.ttlMs, Number(verification.expiresAt))
+    entry.unavailableReason = ''
     entry.reason =
-      reason ||
-      (best.kept ? '保持当前节点（挑战者优势不足）' : healthFallback ? '健康探测整体失败，已回退为全量候选' : '')
+      (result.kept ? '保持当前节点（挑战者优势不足）' : '') ||
+      (healthFallback ? '健康探测整体失败，已回退为全量候选' : '')
     entry.failCount = 0
     applyMapping(domain, entry.chosen)
     evictDomains()
 
     const detail =
       settings.metric === 'Latency'
-        ? `延迟 ${best.best.delay}ms`
-        : `速度 ${Number(best.best.speedKbps || 0).toFixed(1)}KB/s，延迟 ${best.best.delay ?? '-'}ms，评分 ${Number.isFinite(best.best.score) ? Number(best.best.score).toFixed(1) : '-'}`
+        ? `延迟 ${result.best.delay ?? '-'}ms`
+        : `速度 ${Number(result.best.speedKbps || 0).toFixed(1)}KB/s，延迟 ${result.best.delay ?? '-'}ms，评分 ${Number.isFinite(result.best.score) ? Number(result.best.score).toFixed(1) : '-'}`
     log(
       'info',
-      `计算完成 ${domain} → ${entry.chosen}（${detail}${best.kept ? '，保持' : ''}${reason ? '，' + reason : ''}）`,
+      `计算完成 ${domain} → ${entry.chosen}（${detail}${result.kept ? '，保持' : ''}；ok ${result.counts.ok}/${candidates.length}，blocked ${result.counts.blocked}，ambiguous ${result.counts.ambiguous}）`,
     )
     scheduleSave()
   }
@@ -1389,6 +2124,13 @@ export default (Plugin) => {
   /** 校验缓存条目的规则闭包是否仍然有效；返回 false 时条目已被置为 stale */
   const entryStillValid = (domain, entry, now) => {
     if (!entry || entry.status !== 'active' || !entry.chosen) return false
+    // 以 chosen 的最新证据为准：后续扩展上报的真实资源结果会更新 nodeAvailability
+    const chosenEvidence = entry.nodeAvailability?.[entry.chosen]
+    if (!chosenEvidence || chosenEvidence.class !== 'ok' || Number(chosenEvidence.expiresAt) <= now) {
+      invalidateEntry(domain, entry, '选中节点没有新鲜的可用性证据')
+      return false
+    }
+    entry.verification = chosenEvidence
     if (now - (entry.validatedAt || 0) < 30000) return true
     const proxies = getProxies()
     const scope = entry.scope
@@ -1484,9 +2226,19 @@ export default (Plugin) => {
         }
 
         if (entry && entry.status === 'pending') continue
-        if (entry && entry.status === 'failed' && now < (entry.retryAt || 0)) continue
-        if (runtime.inflight.has(host)) continue
-        if (runtime.queue.some((item) => item.domain === host)) continue
+        if (entry && (entry.status === 'failed' || entry.status === 'unavailable')) {
+          if (now < (entry.retryAt || 0)) continue
+          if (entry.refreshing || runtime.inflight.has(host)) continue
+          if (runtime.queue.some((item) => item.domain === host)) continue
+          entry.refreshing = true
+          enqueue({
+            domain: host,
+            scope: entry.scope,
+            force: true,
+            reason: entry.status === 'unavailable' ? 'retry-unavailable' : 'retry',
+          })
+          continue
+        }
 
         // 连接命中的是插件自己的规则：用缓存中的原链路重算
         if (entry && isOwnRule(conn.rule) && entry.scope?.outbound) {
@@ -1570,15 +2322,34 @@ export default (Plugin) => {
         continue
       }
       if (entry.status === 'active' && entry.chosen) {
-        if (now < entry.expiresAt && entry.metric === settings.metric) continue
+        const chosenEvidence = entry.nodeAvailability?.[entry.chosen]
+        const verificationExpired =
+          !chosenEvidence ||
+          chosenEvidence.class !== 'ok' ||
+          Number(chosenEvidence.expiresAt) <= now
+        if (!verificationExpired) entry.verification = chosenEvidence
+        if (!verificationExpired && now < entry.expiresAt && entry.metric === settings.metric) continue
         if (entry.refreshing || runtime.inflight.has(domain)) continue
         if (runtime.queue.some((item) => item.domain === domain)) continue
+        if (verificationExpired) {
+          entry.status = 'stale'
+          entry.chosen = null
+          entry.verification = null
+          entry.expiresAt = 0
+          entry.reason = '可用性证据已过期，等待重新计算'
+          removeMapping(domain)
+        }
         refreshList.push({ domain, entry, force: false, reason: 'sweep' })
         continue
       }
       if (entry.status === 'failed' && (entry.retryAt || 0) <= now && entry.scope?.outbound) {
         if (entry.refreshing || runtime.inflight.has(domain)) continue
         refreshList.push({ domain, entry, force: true, reason: 'retry' })
+        continue
+      }
+      if (entry.status === 'unavailable' && (entry.retryAt || 0) <= now && entry.scope?.outbound) {
+        if (entry.refreshing || runtime.inflight.has(domain)) continue
+        refreshList.push({ domain, entry, force: true, reason: 'retry-unavailable' })
       }
     }
     // 控制每次周期加入的刷新数量，避免大量域名同时到期把队列撑爆
@@ -1629,6 +2400,7 @@ export default (Plugin) => {
         if (DAO_GROUP_TYPES.has(type) || DAO_NON_PROXY_TYPES.has(type)) return false
         if (String(outbound.tag).startsWith(`${runtime.prefix}-test`)) return false
         if (isExcludedNode(String(outbound.tag))) return false
+        if (isInfoNode(String(outbound.tag))) return false
         return true
       })
       .map((outbound) => outbound.tag)
@@ -1703,8 +2475,10 @@ export default (Plugin) => {
   }
 
   const invalidateEntry = (domain, entry, reason) => {
+    if (entry.chosen) entry.lastChosen = entry.lastChosen || entry.chosen
     entry.status = 'stale'
     entry.chosen = null
+    entry.verification = null
     entry.expiresAt = 0
     entry.refreshing = false
     entry.reason = reason
@@ -1730,6 +2504,13 @@ export default (Plugin) => {
     const metric = readConfig().metric
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry || entry.status !== 'active' || !entry.chosen) continue
+      const chosenEvidence = entry.nodeAvailability?.[entry.chosen]
+      if (!chosenEvidence || chosenEvidence.class !== 'ok' || Number(chosenEvidence.expiresAt) <= Date.now()) {
+        invalidateEntry(domain, entry, '选中节点没有新鲜的可用性证据')
+        dropped.push(domain)
+        continue
+      }
+      entry.verification = chosenEvidence
       if (entry.metric !== metric) {
         invalidateEntry(domain, entry, '最优类型已变化，等待重新计算')
         dropped.push(domain)
@@ -2191,7 +2972,7 @@ export default (Plugin) => {
         id: 'ID_dbn_metric',
         title: '最优节点类型',
         description:
-          '延迟：最小延迟；下载质量：真实下载取最大吞吐；综合评分：吞吐与延迟加权。默认综合评分。切换后需要重新测试。',
+          '先判定站点可用性，再在可行节点内排序：延迟只按可达延迟；下载质量按真实吞吐；综合评分按吞吐与延迟加权。默认综合评分。切换后按已有可用性证据重选或重新测试。',
         key: 'MetricType',
         component: 'Radio',
         value: 'Balanced',
@@ -2208,11 +2989,22 @@ export default (Plugin) => {
       })
       ensureItem({
         id: 'ID_dbn_qpre',
-        title: '质量模式延迟预筛数量',
-        description: '先按延迟筛选出最快的 N 个节点再做串行下载测速，默认 6；0 表示对全部节点测速。',
+        title: '质量模式优先测速数量',
+        description:
+          '可用性探测通过后，优先对延迟最低的 N 个可行节点做串行下载测速，默认 6；其余可行节点按轮转补测。0 表示对全部可行节点测速。',
         key: 'QualityPreFilterMax',
         component: 'Input',
         value: '6',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_infonode',
+        title: '信息节点关键词/正则',
+        description:
+          '命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期」等节点参与测速。默认排除三项；清空后不排除任何信息节点。',
+        key: 'InfoNodePattern',
+        component: 'InputList',
+        value: DAO_INFO_NODE_DEFAULT.slice(),
         options: [],
       })
       const metric = next.configuration.find((item) => item && item.key === 'MetricType')
@@ -2259,7 +3051,24 @@ export default (Plugin) => {
     lines.push(
       `- 缓存：${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '-'} → ${entry.expiresAt ? new Date(entry.expiresAt).toLocaleString() : '-'}`,
     )
-    lines.push(`- 选中节点：${entry.chosen || '-'}`)
+    lines.push(`- 选中节点：${entry.chosen || '未固定'}`)
+    if (entry.lastChosen && entry.lastChosen !== entry.chosen) lines.push(`- 上轮节点：${entry.lastChosen}`)
+    if (entry.unavailableReason) {
+      lines.push(
+        `- 无可行节点原因：${DAO_EMPTY_REASON_TEXT[entry.unavailableReason] || entry.unavailableReason}`,
+      )
+    }
+    if (entry.verification) {
+      const v = entry.verification
+      lines.push(
+        `- 选择证据：${v.class || '-'} / ${v.source || '-'} / 置信度 ${v.confidence || '-'} / 有效至 ${v.expiresAt ? new Date(v.expiresAt).toLocaleString() : '-'}`,
+      )
+    }
+    const availability = entry.availability || {}
+    lines.push(
+      `- 可用性：ok ${availability.ok || 0} · blocked ${availability.blocked || 0} · ambiguous ${availability.ambiguous || 0} · auth ${availability.auth_required || 0} · 404 ${availability.not_found || 0} · 5xx ${availability.server_error || 0} · 网络 ${availability.network_error || 0} · 未知 ${availability.unknown || 0}`,
+    )
+    lines.push(`- 可行节点（${entry.feasible?.length || 0}）：${(entry.feasible || []).slice(0, 60).map((item) => (typeof item === 'string' ? item : item?.node)).filter(Boolean).join('、') || '-'}`)
     if (entry.score !== null && entry.score !== undefined) lines.push(`- 评分：${Number(entry.score).toFixed(2)}`)
     if (entry.reason) lines.push(`- 备注：${entry.reason}`)
     lines.push(`- 缓存指纹：\`${entry.fingerprint || '-'}\``)
@@ -2277,18 +3086,21 @@ export default (Plugin) => {
     )
     const expired = !!entry.expiresAt && Date.now() >= entry.expiresAt
     lines.push(
-      `- 映射状态：${mapped ? (expired ? '已写入（缓存已过期，沿用旧节点）' : '已写入') : '未写入'}`,
+      `- 映射状态：${mapped ? (expired ? '已写入（软 TTL 已过期，沿用旧节点）' : '已写入') : entry.chosen ? '未写入' : '未写入（无可行节点）'}`,
     )
     lines.push(`- 最近命中映射：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '未观察到'}`)
     if (entry.observedNode) lines.push(`- 当前实际节点：${entry.observedNode}`)
     lines.push('')
     lines.push(`### 候选与结果（${entry.results?.length || 0}）`)
     if (entry.results?.length) {
-      lines.push('| 节点 | 结果 | 延迟(ms) | 速度(KB/s) | 下载(字节) | 状态 | TTFB(ms) | 样本 | 错误 |')
-      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |')
+      lines.push('| 节点 | 分类 | 置信度 | 来源 | 延迟(ms) | 速度(KB/s) | 下载(字节) | 状态 | TTFB(ms) | 样本 | 错误 |')
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |')
       for (const item of entry.results) {
+        const failureClass =
+          item.failureClass ||
+          (Number(item.status) === 200 || Number(item.status) === 206 ? 'ok' : 'unknown')
         lines.push(
-          `| ${escapeCell(item.node)} | ${item.ok ? '✅' : '❌'} | ${item.delay ?? '-'} | ${item.speedKbps ? Number(item.speedKbps).toFixed(1) : '-'} | ${item.bytes || '-'} | ${item.status || '-'} | ${item.ttfbMs ?? '-'} | ${item.samples || '-'} | ${escapeCell(item.error || '')} |`,
+          `| ${escapeCell(item.node)} | ${failureClass} | ${item.confidence || '-'} | ${item.source || '-'} | ${item.delay ?? '-'} | ${item.speedKbps ? Number(item.speedKbps).toFixed(1) : '-'} | ${item.bytes || '-'} | ${item.status || '-'} | ${item.ttfbMs ?? '-'} | ${item.samples || '-'} | ${escapeCell(item.error || item.reason || '')} |`,
         )
       }
     } else {
@@ -2339,8 +3151,8 @@ export default (Plugin) => {
           </template>
           <Table :columns="columns" :data-source="rows" style="max-height:42vh;" />
           <div style="padding:8px 8px 0;font-size:12px;opacity:.65;line-height:1.7;">
-            <div>映射：✅ 缓存有效且已写入 · ⚠️ 缓存已过期，旧映射继续生效并等待刷新 · ⏳ 尚未写入 · 暂停。</div>
-            <div>过期条目不会立即断流；后台刷新成功后替换节点，刷新失败则暂时沿用旧节点。</div>
+            <div>映射：✅ 可用性证据有效且已写入 · ⚠️ 软 TTL 已过期，旧映射暂时沿用并刷新 · ⏳ 尚未写入/未固定 · 暂停。</div>
+            <div>可用性证据过期会立即撤销映射并回退原链路；无可行节点时不按延迟兜底。</div>
           </div>
           <div v-if="!rows.length" style="padding:24px;text-align:center;opacity:.5;">暂无缓存域名</div>
           <div v-if="totalRows > rows.length" style="padding:8px;text-align:center;opacity:.5;">仅显示最近 {{ rows.length }} / {{ totalRows }} 条，请用搜索缩小范围</div>
@@ -2391,6 +3203,8 @@ export default (Plugin) => {
             stale: '已过期',
             pending: '计算中',
             failed: '失败',
+            unavailable: '无可行节点',
+            no_sample: '无可评分节点',
             invalid: '已失效',
           }
           return map[status] || status
@@ -2404,7 +3218,15 @@ export default (Plugin) => {
             align: 'center',
             customRender: ({ value }) => {
               const color =
-                value === 'active' ? 'green' : value === 'expired' ? 'orange' : value === 'refreshing' || value === 'pending' ? 'blue' : value === 'failed' ? 'red' : 'default'
+                value === 'active'
+                  ? 'green'
+                  : value === 'expired' || value === 'no_sample'
+                    ? 'orange'
+                    : value === 'refreshing' || value === 'pending'
+                      ? 'blue'
+                      : value === 'failed' || value === 'unavailable'
+                        ? 'red'
+                        : 'default'
               return h(resolveComponent('Tag'), { color }, () => statusText(value))
             },
           },
@@ -2414,6 +3236,7 @@ export default (Plugin) => {
             align: 'center',
             customRender: ({ value }) => DAO_METRIC_TEXT[value] || value || '-',
           },
+          { title: '可用性(ok/候选)', key: 'availability', align: 'center' },
           { title: '最优节点', key: 'chosen', minWidth: '180px' },
           { title: '延迟(ms)', key: 'delay', align: 'center' },
           { title: '速度(KB/s)', key: 'speed', align: 'center' },
@@ -2456,23 +3279,33 @@ export default (Plugin) => {
             .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
           return list.slice(0, 300).map((entry) => {
             const chosenRow = (entry.results || []).find((item) => item.node === entry.chosen)
+            const feasibleItem = (entry.feasible || []).find((item) =>
+              (typeof item === 'string' ? item : item?.node) === entry.chosen,
+            )
+            const chosenDelay =
+              (typeof feasibleItem === 'object' ? feasibleItem?.delay : null) ?? chosenRow?.delay
+            const chosenSpeed =
+              (typeof feasibleItem === 'object' ? feasibleItem?.speedKbps : null) ?? chosenRow?.speedKbps
             const expired = !!entry.expiresAt && now >= entry.expiresAt
             const mapped = mappedDomains.has(entry.domain)
             const status = entry.refreshing
               ? 'refreshing'
-              : entry.status === 'active' && expired
-                ? mapped
-                  ? 'expired'
-                  : 'stale'
-                : entry.status
+              : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
+                ? 'no_sample'
+                : entry.status === 'active' && expired
+                  ? mapped
+                    ? 'expired'
+                    : 'stale'
+                  : entry.status
             return {
               id: entry.domain,
               domain: entry.domain,
               status,
               metric: entry.metric,
-              chosen: entry.chosen || '-',
-              delay: chosenRow?.delay ?? '-',
-              speed: chosenRow?.speedKbps ? Number(chosenRow.speedKbps).toFixed(1) : '-',
+              availability: `${Number(entry.availability?.ok) || 0}/${entry.candidates?.length || 0}`,
+              chosen: entry.chosen || '未固定',
+              delay: chosenDelay ?? '-',
+              speed: chosenSpeed ? Number(chosenSpeed).toFixed(1) : '-',
               score: entry.score !== null && entry.score !== undefined ? Number(entry.score).toFixed(1) : '-',
               outbound: entry.scope?.outbound || '-',
               candidates: entry.candidates?.length || 0,
@@ -2798,17 +3631,54 @@ export default (Plugin) => {
   }
 
   const bestFromCachedResults = (entry, metric) => {
-    const rows = Array.isArray(entry.results) ? entry.results : []
-    if (!rows.length) return null
-    if (metric === 'Latency') {
-      if (!rows.some((row) => row.latencyOk && Number(row.delay) > 0)) return null
-    } else if (!rows.some((row) => row.downloadOk && Number(row.speedKbps) > 0)) {
-      return null
+    const now = Date.now()
+    const feasible = Array.isArray(entry.feasible) ? entry.feasible : []
+    let rows = []
+    if (feasible.length) {
+      rows = feasible
+        .map((item) => {
+          const node = typeof item === 'string' ? item : item?.node
+          const ev = entry.nodeAvailability?.[node]
+          if (!node || !ev || ev.class !== 'ok' || Number(ev.expiresAt) <= now) return null
+          const delay = Number(typeof item === 'string' ? 0 : item.delay)
+          const speedKbps = Number(typeof item === 'string' ? 0 : item.speedKbps)
+          return {
+            node,
+            availabilityOk: true,
+            sampleOk: !!(typeof item === 'object' && item.sampleOk),
+            latencyOk: Number.isFinite(delay) && delay > 0,
+            delay: Number.isFinite(delay) && delay > 0 ? delay : null,
+            speedKbps: Number.isFinite(speedKbps) ? speedKbps : 0,
+            failureClass: 'ok',
+            confidence: ev.confidence,
+            source: ev.source,
+            at: ev.at,
+          }
+        })
+        .filter(Boolean)
+    } else {
+      // 旧条目没有 feasible：只接受明确 200/206 且仍有新鲜 ok 证据的行，绝不使用 row.ok
+      rows = (entry.results || [])
+        .filter((row) => Number(row.status) === 200 || Number(row.status) === 206)
+        .map((row) => {
+          const ev = entry.nodeAvailability?.[row.node]
+          if (!ev || ev.class !== 'ok' || Number(ev.expiresAt) <= now) return null
+          return {
+            ...row,
+            availabilityOk: true,
+            sampleOk: !!row.downloadOk || Number(row.bytes) >= DAO_MIN_BYTES,
+            failureClass: 'ok',
+            confidence: ev.confidence,
+            source: ev.source,
+            at: ev.at,
+          }
+        })
+        .filter(Boolean)
     }
+    if (!rows.length) return null
     const result = chooseBest(metric, rows, entry.chosen)
     if (!result.best) return null
-    const chosen = result.best.node
-    if (runtime.slots[chosen] === undefined) return null
+    if (runtime.slots[result.best.node] === undefined) return null
     return result.best
   }
 
@@ -2845,19 +3715,28 @@ export default (Plugin) => {
       }
       const best = bestFromCachedResults(entry, metric)
       if (best) {
+        const verification = entry.nodeAvailability?.[best.node]
         entry.metric = metric
         entry.chosen = best.node
+        entry.verification = verification
         entry.score = Number.isFinite(best.score) ? best.score : null
         entry.status = 'active'
-        entry.expiresAt = Math.min(entry.expiresAt || Date.now() + settings.ttlMs, Date.now() + settings.ttlMs)
+        entry.expiresAt = Math.min(
+          entry.expiresAt || Date.now() + settings.ttlMs,
+          Date.now() + settings.ttlMs,
+          Number(verification?.expiresAt) || Date.now() + settings.ttlMs,
+        )
         entry.refreshing = false
-        entry.reason = '已复用已有测速结果'
+        entry.reason = '已复用已有可用性证据'
         entry.appliedAt = null
         entry.observedNode = null
+        entry.unavailableReason = ''
         applyMapping(domain, best.node)
         reused++
         continue
       }
+      // 没有新鲜可用性证据：撤销映射并按新指标重算，绝不让 blocked/unknown 因换指标复活
+      invalidateEntry(domain, entry, '最优类型已变化，且没有可复用的可用性证据，等待重新计算')
       entry.metric = metric
       entry.expiresAt = 0
       entry.refreshing = true
@@ -3091,6 +3970,9 @@ export default (Plugin) => {
       }
       if (String(old?.ExcludeNodes) !== String(config?.ExcludeNodes)) {
         log('warn', '排除节点已修改，将在下次重新计算时生效')
+      }
+      if (String(old?.InfoNodePattern) !== String(config?.InfoNodePattern)) {
+        log('warn', '信息节点规则已修改，将在下次重新计算时生效')
       }
     } catch (error) {
       log('error', `应用插件配置失败：${error?.message || error}`)
