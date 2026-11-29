@@ -22,9 +22,12 @@ const EXPORTED = [
   'countEvidence',
   'evidenceFresh',
   'downloadOnce',
+  'headStatusOnce',
   'scoreOf',
   'computeFeasible',
   'runQualityTests',
+  'latencyRowsFromProbe',
+  'retryDelayFor',
   'bestFromCachedResults',
   'entryStillValid',
   'invalidateEntry',
@@ -200,10 +203,92 @@ test('classifyResult：只有明确 2xx 才是 ok，根路径 403 是 ambiguous'
   assert.equal(classifyResult({ status: 500 }).failureClass, 'server_error')
   assert.equal(classifyResult({ status: 407 }).failureClass, 'local_error')
   assert.equal(classifyResult({ status: 0, error: 'timeout' }).failureClass, 'network_error')
-  assert.equal(classifyResult({ status: 0, cancelled: 'cap' }).failureClass, 'unknown')
+  // 主动取消丢失状态码：根路径探测只能判 ambiguous，不能当作 ok
+  assert.equal(classifyResult({ status: 0, cancelled: 'cap' }).failureClass, 'ambiguous')
+  assert.equal(
+    classifyResult({ status: 0, source: 'root_probe', cancelled: 'time', bytes: 1024 * 1024 }).failureClass,
+    'ambiguous',
+  )
+  // 质量测速只在已 ok 节点上跑，主动取消但已有足够样本时按部分样本计速
+  assert.equal(
+    classifyResult({ status: 0, source: 'quality_probe', cancelled: 'time', bytes: 128 * 1024 }).failureClass,
+    'ok',
+  )
+  assert.equal(
+    classifyResult({ status: 0, source: 'quality_probe', cancelled: 'cap', bytes: 1024 }).failureClass,
+    'ambiguous',
+  )
+  assert.equal(classifyResult({ status: 0, cancelled: 'hard-timeout' }).failureClass, 'network_error')
   assert.equal(classifyResult({ status: 204 }).failureClass, 'unknown')
   assert.equal(classifyResult({ status: 200, expect204: true }).failureClass, 'status_mismatch')
   assert.equal(classifyResult({ status: 204, expect204: true }).failureClass, 'transport_ok')
+})
+
+test('latencyRowsFromProbe 复用任意已测到的 TTFB，缺少 TTFB 的 ok 节点才补测', () => {
+  const { internals } = createHarness()
+  const { latencyRowsFromProbe } = internals
+  const derived = latencyRowsFromProbe([
+    { node: 'A', failureClass: 'ok', ttfbMs: 25.4, at: 1 },
+    { node: 'B', failureClass: 'ok', ttfbMs: 0, at: 2 },
+    { node: 'C', failureClass: 'ambiguous', ttfbMs: 10, at: 3 },
+  ])
+  assert.equal(derived.rows.length, 2)
+  assert.deepEqual(derived.rows.map((r) => r.node).sort(), ['A', 'C'])
+  assert.equal(derived.rows.find((r) => r.node === 'A').delay, 25)
+  assert.equal(derived.rows.find((r) => r.node === 'C').delay, 10)
+  assert.equal(derived.rows[0].latencyOk, true)
+  assert.deepEqual(derived.missing, ['B'])
+})
+
+test('retryDelayFor 指数退避并在 60 分钟封顶', () => {
+  const { internals } = createHarness()
+  const { retryDelayFor } = internals
+  assert.equal(retryDelayFor(0), 5 * 60 * 1000)
+  assert.equal(retryDelayFor(1), 10 * 60 * 1000)
+  assert.equal(retryDelayFor(2), 20 * 60 * 1000)
+  assert.equal(retryDelayFor(3), 40 * 60 * 1000)
+  assert.equal(retryDelayFor(4), 60 * 60 * 1000)
+  assert.equal(retryDelayFor(99), 60 * 60 * 1000)
+  assert.equal(retryDelayFor(-3), 5 * 60 * 1000)
+})
+
+test('downloadOnce 硬超时覆盖 sample 取消，返回 hard-timeout', async (t) => {
+  const { internals } = createHarness({
+    download: () => new Promise(() => {}),
+  })
+  internals.runtime.testPort = 20124
+  internals.runtime.requireAuth = false
+  internals.runtime.slots = { A: 0 }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const promise = internals.downloadOnce({
+      node: 'A',
+      testUrl: 'https://example.com/',
+      settings: {},
+      sampleMs: 50,
+      maxKB: 16,
+    })
+    await Promise.resolve()
+    t.mock.timers.tick(50)
+    t.mock.timers.tick(15000)
+    const result = await promise
+    assert.equal(result.hardTimeout, true)
+    assert.equal(result.cancelled, 'hard-timeout')
+    assert.equal(result.status, 0)
+  } finally {
+    t.mock.timers.reset()
+  }
+})
+
+test('headStatusOnce：HttpHead 缺失时返回 null，可用时返回状态码', async () => {
+  const { internals, Plugins } = createHarness()
+  internals.runtime.testPort = 20124
+  internals.runtime.requireAuth = false
+  internals.runtime.slots = { A: 0 }
+  assert.equal(await internals.headStatusOnce('A', 'https://example.com/'), null)
+  Plugins.HttpHead = async () => ({ status: 200, headers: {}, body: '' })
+  const result = await internals.headStatusOnce('A', 'https://example.com/')
+  assert.equal(result.status, 200)
 })
 
 test('downloadOnce：200+10KB 只算可达，206+64KB 才算有效样本', async () => {
@@ -392,6 +477,41 @@ test('空可行集原因：404、全部 blocked、全部网络失败分别归类
   assert.equal(run('server_error', 'medium', 429, 'rate_limited').emptyReason, 'rate-limited')
 })
 
+test('可行节点没有吞吐样本时按延迟回退，而不是 no-valid-sample', () => {
+  const { internals } = createHarness()
+  const { makeEvidence, computeFeasible } = internals
+  const now = Date.now()
+  const evidence = {}
+  const rows = []
+  const delays = { A: 30, B: 80 }
+  for (const node of ['A', 'B']) {
+    evidence[node] = makeEvidence('ok', 'medium', 'root_probe', 200, 'ok', now)
+    rows.push({
+      node,
+      availabilityOk: true,
+      sampleOk: false,
+      latencyOk: true,
+      delay: delays[node],
+      speedKbps: 0,
+      failureClass: 'ok',
+      confidence: 'medium',
+      source: 'root_probe',
+      at: now,
+    })
+  }
+  const result = computeFeasible({
+    rows,
+    evidence,
+    candidates: ['A', 'B'],
+    metric: 'Balanced',
+    incumbent: null,
+    previous: null,
+  })
+  assert.equal(result.best?.node, 'A')
+  assert.equal(result.latencyFallback, true)
+  assert.equal(result.counts.ok, 2)
+})
+
 test('runQualityTests 预筛 6 个后仍会轮转补测第 7 个 ok 节点', async () => {
   const { internals } = createHarness({
     download: async ({ node }) => {
@@ -409,7 +529,7 @@ test('runQualityTests 预筛 6 个后仍会轮转补测第 7 个 ok 节点', asy
   const evidence = {}
   for (const node of nodes) evidence[node] = okEvidence()
   const latencyRows = nodes.map((node, index) => ({ node, delay: (index + 1) * 10, latencyOk: true }))
-  const results = await internals.runQualityTests(
+  const firstRun = await internals.runQualityTests(
     'example.com',
     nodes,
     latencyRows,
@@ -419,7 +539,20 @@ test('runQualityTests 预筛 6 个后仍会轮转补测第 7 个 ok 节点', asy
     evidence,
     [],
   )
-  assert.equal(results.size, 7)
+  assert.equal(firstRun.size, 6)
+
+  // 有历史可行集时才轮转补测，避免首次计算串行测十几个节点
+  const results = await internals.runQualityTests(
+    'example.com',
+    nodes,
+    latencyRows,
+    'https://example.com/',
+    { qualityPreFilterMax: 6, qualitySampleMs: 100, qualityMaxKB: 2048 },
+    null,
+    evidence,
+    ['N1'],
+  )
+  assert.ok(results.size >= 7)
   assert.ok(results.has('N7'))
 })
 
@@ -492,12 +625,15 @@ test('computeJob 端到端：403 节点被排除，只从 200 可行节点中选
     C: { type: 'vmess', __slot: 2 },
     '剩余流量': { type: 'vmess', __slot: 3 },
   }
+  const probeRanges = []
   const { internals, closeTimers, setProxies } = createHarness({
     proxies,
     download: async ({ url, node, headers }) => {
       if (url.includes('gstatic.com')) return { status: 204 }
-      if (String(headers?.Range || '').includes('16383')) {
-        return node === 'A' ? { status: 403 } : { status: 200, bytes: 16 * 1024 }
+      const range = String(headers?.Range || '')
+      probeRanges.push(range)
+      if (range.includes('bytes=0-2047')) {
+        return node === 'A' ? { status: 403 } : { status: 200, bytes: 2 * 1024 }
       }
       if (node === 'B') return { status: 200, bytes: 300 * 1024 }
       if (node === 'C') return { status: 200, bytes: 100 * 1024 }
@@ -551,6 +687,8 @@ test('computeJob 端到端：403 节点被排除，只从 200 可行节点中选
   assert.equal(entry.status, 'active')
   assert.equal(entry.chosen, 'B')
   assert.deepEqual(entry.candidates.slice().sort(), ['A', 'B', 'C'])
+  // 保护 v2.1.1 的核心修复：三个候选各发一次 2KB Range 可用性探测
+  assert.equal(probeRanges.filter((range) => range === 'bytes=0-2047').length, 3)
   assert.equal(entry.availability.ok, 2)
   assert.equal(entry.availability.blocked, 1)
   assert.deepEqual(entry.feasible.map((item) => item.node).sort(), ['B', 'C'])
@@ -616,6 +754,20 @@ test('computeJob 端到端：全 403 不固定、不写全局熔断、回退原�
   assert.equal(entry.availability.ok, 0)
   assert.equal(state.nodeStats.A?.openUntil || 0, 0)
   assert.equal(state.nodeStats.B?.openUntil || 0, 0)
+  assert.equal(entry.retryCount, 1)
+  const firstDelay = entry.retryAt - Date.now()
+  assert.ok(firstDelay > 4.5 * 60 * 1000 && firstDelay <= 5 * 60 * 1000)
+
+  // 连续失败时重试间隔翻倍，避免无可信证据的域名每 5 分钟全量重测
+  await internals.computeJob({
+    domain: 'blocked.test',
+    scope: entry.scope,
+    force: true,
+  })
+  assert.equal(entry.retryCount, 2)
+  const secondDelay = entry.retryAt - Date.now()
+  assert.ok(secondDelay > 9.5 * 60 * 1000 && secondDelay <= 10 * 60 * 1000)
+  closeTimers()
 })
 
 test('entryStillValid 撤销没有新鲜 ok 证据的映射', () => {

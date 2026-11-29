@@ -2,7 +2,7 @@
 # 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
 - id: domain-best-node
   name: 域名最优节点
-  version: v2.1.0
+  version: v2.1.1
   group: Extensions
   description: 按完整域名选择「对该站点真实可用且最快」的境外出站节点；先对全部候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。候选范围为规则目标出站组的递归闭包，支持 local 规则集热更新与节点健康分层。
   tags:
@@ -125,13 +125,14 @@
       options: []
     - id: ID_dbn_infonode
       title: 信息节点关键词/正则
-      description: 命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期」之类的信息节点参与测速。默认排除三项；清空后不排除任何信息节点。
+      description: 命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期/距离下次重置」之类的信息节点参与测速。默认排除四项；清空后不排除任何信息节点。
       key: InfoNodePattern
       component: InputList
       value:
         - 剩余流量
         - 套餐到期
         - 到期时间
+        - 距离下次重置
       options: []
     - id: ID_dbn_udp
       title: 同时接管 UDP（QUIC）

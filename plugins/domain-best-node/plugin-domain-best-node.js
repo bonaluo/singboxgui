@@ -1,5 +1,5 @@
 /**
- * 域名最优节点（Domain Best Node）v2.1.0
+ * 域名最优节点（Domain Best Node）v2.1.1
  *
  * 目标：为每个访问域名挑选「对该站点真实可用且最快」的境外出站节点。
  * 可用性优先（availability-first）：延迟低、带宽高但对本站点返回 403 的节点不是最优。
@@ -8,8 +8,8 @@
  *  1. 通过 Clash API 的 /connections 观察新连接，读取 rule / chains / metadata.host，
  *     还原「原链路」：命中的规则、规则目标出站组（或 route.final）。
  *  2. 候选范围 = 规则目标出站组的「递归闭包」中的全部叶子节点；信息节点
- *     （剩余流量/套餐到期/到期时间）在候选层排除。
- *  3. 对全部候选做廉价状态探测（Range 约 16KB、2 秒），把结果分类为
+ *     （剩余流量/套餐到期/到期时间/距离下次重置）在候选层排除。
+ *  3. 对全部候选做廉价状态探测（Range 约 2KB、2 秒），把结果分类为
  *     ok / blocked / ambiguous / auth_required / not_found / server_error /
  *     network_error / local_error / unknown，并以证据形式缓存。
  *     根路径 403/451 默认 ambiguous；只有扩展上报的真实资源 403 或同轮存在
@@ -29,7 +29,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.1.0'
+const DAO_PLUGIN_VERSION = 'v2.1.1'
 const DAO_STATS_VERSION = 2
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
@@ -37,7 +37,13 @@ const DAO_MAX_RESULTS = 24
 const DAO_MAX_FEASIBLE = 32
 const DAO_MAX_STATE_BYTES = 8 * 1024 * 1024
 const DAO_PROBE_SAMPLE_MS = 2000
+// 可用性探测只取极小 Range：让支持 Range 的站点在采样窗口内自然完成并保留 2xx 状态码。
+// 旧版取 16KB，慢节点会触发主动取消，Plugins.Download 取消后不返回状态码，导致正常节点被判 unknown。
+const DAO_PROBE_RANGE_KB = 2
 const DAO_PROBE_MAX_KB = 16
+// 单轮质量测速的额外样本上限：避免首次计算就串行测十几个节点、刷新时被上轮 feasible 撑到几十个。
+const DAO_QUALITY_EXTRA_MAX = 3
+const DAO_QUALITY_ROTATE_MAX = 3
 const DAO_AVAILABILITY_TTL_MS = 15 * 60 * 1000
 const DAO_BLOCKED_HIGH_TTL_MS = 30 * 60 * 1000
 const DAO_BLOCKED_MEDIUM_TTL_MS = 10 * 60 * 1000
@@ -50,7 +56,9 @@ const DAO_HEALTH_TTL_MS = 10 * 60 * 1000
 const DAO_HEALTH_RETRY_MS = 60 * 1000
 const DAO_GLOBAL_OPEN_MS = 10 * 60 * 1000
 const DAO_RETRY_MS = 5 * 60 * 1000
-const DAO_INFO_NODE_DEFAULT = ['剩余流量', '套餐到期', '到期时间']
+const DAO_RETRY_MAX_MS = 60 * 60 * 1000
+const DAO_INFO_NODE_DEFAULT = ['剩余流量', '套餐到期', '到期时间', '距离下次重置']
+const DAO_INFO_NODE_LEGACY = ['剩余流量', '套餐到期', '到期时间']
 const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -193,9 +201,13 @@ export default (Plugin) => {
     const ignorePinGroups = Array.isArray(Plugin.IgnorePinGroups)
       ? Plugin.IgnorePinGroups.map((v) => String(v || '')).filter(Boolean)
       : []
-    const infoNodePatterns = Array.isArray(Plugin.InfoNodePattern)
+    let infoNodePatterns = Array.isArray(Plugin.InfoNodePattern)
       ? Plugin.InfoNodePattern.map((v) => String(v || '')).filter(Boolean)
       : DAO_INFO_NODE_DEFAULT.slice()
+    // 老安装的元数据可能仍停留在三项默认值：运行时也补齐，避免要等一次重载才生效。
+    if (JSON.stringify(infoNodePatterns) === JSON.stringify(DAO_INFO_NODE_LEGACY)) {
+      infoNodePatterns = DAO_INFO_NODE_DEFAULT.slice()
+    }
     return {
       autoStartup: Plugin.AutoStartup === true,
       metric,
@@ -716,6 +728,23 @@ export default (Plugin) => {
     }
   }
 
+  /** 加载时清掉已过期与迁移遗留的 legacy_unknown 证据，缩小状态文件并避免过期证据继续占位。 */
+  const pruneLoadedEvidence = () => {
+    const now = Date.now()
+    let removed = 0
+    for (const entry of Object.values(state.domains)) {
+      const map = entry?.nodeAvailability
+      if (!map || typeof map !== 'object') continue
+      for (const [node, ev] of Object.entries(map)) {
+        if (!ev || String(ev.reason || '').startsWith('legacy_unknown') || Number(ev.expiresAt) <= now) {
+          delete map[node]
+          removed++
+        }
+      }
+    }
+    return removed
+  }
+
   const applyLoadedState = (raw) => {
     if (!raw || typeof raw !== 'object') return
     runtime.stateLoadedFromFile = true
@@ -765,6 +794,8 @@ export default (Plugin) => {
     if (raw.version === 2 && state.statsVersion < DAO_STATS_VERSION) {
       migrateAvailabilityState()
     }
+    const pruned = pruneLoadedEvidence()
+    if (pruned) log('info', `加载时清理 ${pruned} 条过期/迁移遗留证据`)
   }
 
   const loadState = async () => {
@@ -1007,10 +1038,40 @@ export default (Plugin) => {
   }
 
   /**
+   * Range 请求被主动取消时状态码会丢失。若已收到部分响应体，补一次无 body 的 HEAD
+   * 取状态码（HEAD 不下载正文，通常很快），避免忽略 Range 的站点全部被判 ambiguous。
+   */
+  const headStatusOnce = async (node, testUrl) => {
+    if (typeof Plugins.HttpHead !== 'function') return null
+    const slot = runtime.slots[node]
+    if (slot === undefined || !runtime.testPort) return null
+    const cancelId = `dao-head-${Plugins.sampleID()}`
+    runtime.cancelIds.add(cancelId)
+    try {
+      const res = await Plugins.HttpHead(
+        testUrl,
+        {
+          'User-Agent': DAO_BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'Cache-Control': 'no-cache',
+        },
+        { Proxy: proxyUrlForSlot(slot), Redirect: true, Timeout: 5, CancelId: cancelId },
+      )
+      const status = Number(res?.status) || 0
+      return status > 0 ? { status } : null
+    } catch {
+      return null
+    } finally {
+      runtime.cancelIds.delete(cancelId)
+    }
+  }
+
+  /**
    * 通过测速入口下载一次。返回 status / 字节数 / TTFB / 吞吐。
    * 只有 200/206 且数据量足够才算成功；204 用于健康探测。
    */
-  const downloadOnce = async ({ node, testUrl, settings, sampleMs, maxKB, expect204 }) => {
+  const downloadOnce = async ({ node, testUrl, settings, sampleMs, maxKB, rangeKB, expect204 }) => {
     const slot = runtime.slots[node]
     if (slot === undefined || !runtime.testPort) {
       return { ok: false, error: '测速入口未就绪', status: 0, bytes: 0 }
@@ -1019,6 +1080,7 @@ export default (Plugin) => {
     runtime.cancelIds.add(cancelId)
     const path = `${CACHE_DIR}/q-${slot}-${cancelId}.bin`
     const capBytes = Math.max(16, maxKB) * 1024
+    const rangeBytes = Math.max(1, Number(rangeKB) || maxKB) * 1024
     const started = Date.now()
     let progressBytes = 0
     let firstByteAt = 0
@@ -1038,7 +1100,9 @@ export default (Plugin) => {
     let hardTimer = 0
     const hardTimeout = new Promise((_, reject) => {
       hardTimer = setTimeout(() => {
-        cancelled = cancelled || 'hard-timeout'
+        // 硬超时是终态：必须覆盖 sampleMs 定时器先写入的 'time'/'cap'，
+        // 否则 classifyResult 的 hard-timeout 分支永远不可达。
+        cancelled = 'hard-timeout'
         hardTimedOut = true
         try {
           Plugins.HttpCancel(cancelId)
@@ -1058,7 +1122,7 @@ export default (Plugin) => {
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
             'Accept-Encoding': 'identity',
             'Cache-Control': 'no-cache',
-            Range: `bytes=0-${capBytes - 1}`,
+            Range: `bytes=0-${rangeBytes - 1}`,
           },
           (progress) => {
             const value = Number(progress) || 0
@@ -1133,6 +1197,7 @@ export default (Plugin) => {
     status = 0,
     error = '',
     cancelled = '',
+    bytes = 0,
     sampleOk = false,
     expect204 = false,
   } = {}) => {
@@ -1183,6 +1248,10 @@ export default (Plugin) => {
     if (st === 407) {
       return { failureClass: 'local_error', confidence: 'high', source, status: st, reason: 'local_error' }
     }
+    if (st === 405 || st === 501) {
+      // HEAD 回退时服务器不支持该方法：状态未知，不能据此判断可用性。
+      return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'method_not_allowed' }
+    }
     if (st === 204) {
       return { failureClass: 'unknown', confidence: 'low', source, status: st, reason: 'http_204' }
     }
@@ -1190,6 +1259,23 @@ export default (Plugin) => {
       return { failureClass: 'unknown', confidence: 'low', source, status: st, reason: 'redirect_not_followed' }
     }
     if (st === 0) {
+      // 主动取消时 Plugins.Download 不返回状态码：可用性探测拿不到 2xx 证据，只能判 ambiguous；
+      // 质量测速本来就靠「采样窗口内已下载字节」计速，且只在已 ok 的节点上执行，可接受部分样本。
+      if (cancelled === 'hard-timeout') {
+        return {
+          failureClass: 'network_error',
+          confidence: source === 'health_probe' ? 'high' : 'medium',
+          source,
+          status: 0,
+          reason: 'hard_timeout',
+        }
+      }
+      if (cancelled) {
+        if (source === 'quality_probe' && Number(bytes) >= DAO_MIN_BYTES) {
+          return { failureClass: 'ok', confidence: 'medium', source, status: 0, reason: 'partial_sample' }
+        }
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: 0, reason: `cancelled_${cancelled}` }
+      }
       if (isNetworkErrorText(text)) {
         return {
           failureClass: 'network_error',
@@ -1198,9 +1284,6 @@ export default (Plugin) => {
           status: 0,
           reason: 'network_error',
         }
-      }
-      if (cancelled) {
-        return { failureClass: 'unknown', confidence: 'low', source, status: 0, reason: `cancelled_${cancelled}` }
       }
       return { failureClass: 'unknown', confidence: 'low', source, status: 0, reason: 'empty_response' }
     }
@@ -1375,6 +1458,7 @@ export default (Plugin) => {
             settings,
             sampleMs: DAO_PROBE_SAMPLE_MS,
             maxKB: DAO_PROBE_MAX_KB,
+            rangeKB: DAO_PROBE_RANGE_KB,
           })
         } catch (error) {
           result = {
@@ -1390,11 +1474,27 @@ export default (Plugin) => {
             error: String(error?.message || error),
           }
         }
+        // 主动取消但已经收到响应体：补 HEAD 取状态码，避免忽略 Range 的站点全部 ambiguous。
+        if (
+          result.status === 0 &&
+          result.cancelled &&
+          result.cancelled !== 'hard-timeout' &&
+          Number(result.bytes) > 0
+        ) {
+          const head = await headStatusOnce(node, testUrl)
+          if (head) {
+            result.status = head.status
+            result.headFallback = true
+            result.error = ''
+            if (head.status === 200 || head.status === 206) result.availabilityOk = true
+          }
+        }
         const classified = classifyResult({
           source: 'root_probe',
           status: result.status,
           error: result.error,
           cancelled: result.cancelled,
+          bytes: result.bytes,
           sampleOk: result.sampleOk,
         })
         rows[index] = {
@@ -1425,6 +1525,35 @@ export default (Plugin) => {
     return valid
   }
 
+  /**
+   * 可用性探测本身已经测到首字节时间，直接作为延迟排序依据，省掉第二轮全候选延迟测试。
+   * 只有极少数 2xx 但没拿到 TTFB 的节点才需要补测。
+   */
+  const latencyRowsFromProbe = (probeRows) => {
+    const rows = []
+    const missing = []
+    for (const row of probeRows || []) {
+      if (!row) continue
+      const ttfb = Number(row.ttfbMs)
+      if (Number.isFinite(ttfb) && ttfb > 0) {
+        // TTFB 是计时测量，不是可用性证据；即使本轮探测被取消，只要收到首字节就可用于延迟排序。
+        rows.push({
+          node: row.node,
+          latencyOk: true,
+          delay: Math.max(1, Math.round(ttfb)),
+          error: '',
+          failureClass: 'reachable',
+          confidence: 'low',
+          source: 'probe_ttfb',
+          at: row.at,
+        })
+      } else if (row.failureClass === 'ok') {
+        missing.push(row.node)
+      }
+    }
+    return { rows, missing }
+  }
+
   const scoreOf = (metric, row) => {
     const available = row.availabilityOk === true || row.failureClass === 'ok'
     if (!available) return -Infinity
@@ -1432,7 +1561,9 @@ export default (Plugin) => {
       return row.latencyOk && Number(row.delay) > 0 ? 1e6 - Number(row.delay) : -Infinity
     }
     if (!row.sampleOk || !(Number(row.speedKbps) > 0)) return -Infinity
-    const delay = Number(row.delay) || 0
+    const rawDelay = Number(row.delay)
+    // 缺少延迟时用探测采样时长作为保守惩罚，避免把「延迟未知」当成 0 毫秒而误选。
+    const delay = Number.isFinite(rawDelay) && rawDelay > 0 ? rawDelay : DAO_PROBE_SAMPLE_MS
     if (metric === 'Quality') return Number(row.speedKbps)
     return Number(row.speedKbps) / (1 + delay / 200)
   }
@@ -1480,12 +1611,19 @@ export default (Plugin) => {
     const previousTags = (previousFeasible || [])
       .map((item) => (typeof item === 'string' ? item : item?.node))
       .filter(Boolean)
+    let previousAdded = 0
     for (const node of [incumbent, ...previousTags]) {
-      if (node && okNodes.includes(node) && !pool.includes(node) && !extras.includes(node)) extras.push(node)
+      if (node && okNodes.includes(node) && !pool.includes(node) && !extras.includes(node)) {
+        extras.push(node)
+        if (node !== incumbent) previousAdded++
+        if (previousAdded >= DAO_QUALITY_EXTRA_MAX) break
+      }
     }
+    const hasHistory = !!incumbent || previousTags.length > 0
     const remaining = okNodes.filter((node) => !pool.includes(node) && !extras.includes(node))
-    if (settings.qualityPreFilterMax > 0 && remaining.length) {
-      const take = Math.min(settings.qualityPreFilterMax, remaining.length)
+    // 首次计算只测预筛集合；轮转补测留给后续刷新，避免首载串行 12 个下载。
+    if (settings.qualityPreFilterMax > 0 && remaining.length && hasHistory) {
+      const take = Math.min(DAO_QUALITY_ROTATE_MAX, remaining.length)
       const start = runtime.qualityCursor++ % remaining.length
       for (let i = 0; i < take; i++) {
         const node = remaining[(start + i) % remaining.length]
@@ -1528,8 +1666,17 @@ export default (Plugin) => {
         status: result.status,
         error: result.error,
         cancelled: result.cancelled,
+        bytes: result.bytes,
         sampleOk: result.sampleOk,
       })
+      // 达到采样窗口/上限被主动取消时，状态码会丢失；只要已下载到足够样本，仍按部分样本计速。
+      // 硬超时（网络栈卡死 15 秒以上）或耗时明显超出采样窗口的样本不可信，不能计为有效样本。
+      const partialUsable =
+        classified.failureClass === 'ok' &&
+        classified.reason === 'partial_sample' &&
+        !result.hardTimeout &&
+        Number(result.elapsedMs) <= settings.qualitySampleMs + 2000
+      const effectiveSampleOk = !!result.sampleOk || partialUsable
       let ev = makeEvidence(
         classified.failureClass,
         classified.confidence,
@@ -1542,9 +1689,9 @@ export default (Plugin) => {
       recordHostEvidence(evidence, node, ev)
       results.set(node, {
         node,
-        availabilityOk: !!result.availabilityOk,
-        sampleOk: !!result.sampleOk,
-        downloadOk: !!result.sampleOk,
+        availabilityOk: !!result.availabilityOk || effectiveSampleOk,
+        sampleOk: effectiveSampleOk,
+        downloadOk: effectiveSampleOk,
         bytes: result.bytes || 0,
         elapsedMs: result.elapsedMs || 0,
         ttfbMs: result.ttfbMs ?? null,
@@ -1652,11 +1799,21 @@ export default (Plugin) => {
 
     let best = null
     let kept = false
+    let latencyFallback = false
     const scored = feasibleRows.filter((row) => Number.isFinite(scoreOf(metric, row)))
     if (scored.length) {
       const result = chooseBest(metric, feasibleRows, incumbent)
       best = result.best
       kept = result.kept
+    } else if (metric !== 'Latency' && feasibleRows.length) {
+      // 可行节点里没有有效吞吐样本（例如根路径小于 64KB、动态页面无法计速）：
+      // 只在已确认 ok 的节点内按延迟回退，避免把 no-valid-sample 变成永久不固定。
+      const fallback = chooseBest('Latency', feasibleRows, incumbent)
+      if (fallback.best) {
+        best = fallback.best
+        kept = fallback.kept
+        latencyFallback = true
+      }
     } else if (
       incumbent &&
       feasibleTags.includes(incumbent) &&
@@ -1714,7 +1871,7 @@ export default (Plugin) => {
       } else emptyReason = 'no-valid-sample'
     }
 
-    return { best, kept, feasible: feasibleRows, counts, emptyReason }
+    return { best, kept, feasible: feasibleRows, counts, emptyReason, latencyFallback }
   }
 
   const enqueue = (job) => {
@@ -1773,6 +1930,18 @@ export default (Plugin) => {
       delete state.domains[domain]
     }
     if (removeCount > 0) log('info', `缓存域名超过上限，已清理 ${removeCount} 个最久未使用的域名`)
+  }
+
+  /** 无可行节点时指数退避重试：5 → 10 → 20 → 40 → 60 分钟，避免每 5 分钟全量重测。 */
+  const retryDelayFor = (count) => {
+    const n = Math.max(0, Number(count) || 0)
+    return Math.min(DAO_RETRY_MAX_MS, DAO_RETRY_MS * Math.pow(2, Math.min(6, n)))
+  }
+
+  const scheduleRetry = (entry) => {
+    const count = Math.max(0, Number(entry.retryCount) || 0)
+    entry.retryCount = Math.min(6, count + 1)
+    entry.retryAt = Date.now() + retryDelayFor(count)
   }
 
   const computeJob = async (job) => {
@@ -1881,7 +2050,11 @@ export default (Plugin) => {
     let qualityMap = new Map()
     try {
       probeRows = await runAvailabilityProbe(ordered, testUrl, settings, evidence)
-      latencyRows = await runLatencyTests(candidates, testUrl, settings)
+      const derived = latencyRowsFromProbe(probeRows)
+      latencyRows = derived.rows
+      if (derived.missing.length && !runtime.stopRequested) {
+        latencyRows = latencyRows.concat(await runLatencyTests(derived.missing, testUrl, settings))
+      }
       if (settings.metric !== 'Latency' && !runtime.stopRequested) {
         qualityMap = await runQualityTests(
           domain,
@@ -1952,7 +2125,7 @@ export default (Plugin) => {
       entry.verification = null
       entry.status = 'unavailable'
       entry.expiresAt = 0
-      entry.retryAt = Date.now() + DAO_RETRY_MS
+      scheduleRetry(entry)
       entry.score = null
       entry.unavailableReason = result.emptyReason || 'insufficient-evidence'
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason] || '无可行节点'
@@ -1986,7 +2159,7 @@ export default (Plugin) => {
       entry.verification = null
       entry.status = 'unavailable'
       entry.expiresAt = 0
-      entry.retryAt = Date.now() + DAO_RETRY_MS
+      scheduleRetry(entry)
       entry.unavailableReason = 'insufficient-evidence'
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason]
       removeMapping(domain)
@@ -1998,7 +2171,7 @@ export default (Plugin) => {
     entry.lastChosen = previous?.chosen || entry.lastChosen || null
     entry.verification = verification
     entry.score =
-      settings.metric === 'Latency'
+      settings.metric === 'Latency' || result.latencyFallback
         ? null
         : Number.isFinite(result.best.score)
           ? result.best.score
@@ -2007,15 +2180,17 @@ export default (Plugin) => {
     entry.expiresAt = Math.min(Date.now() + settings.ttlMs, Number(verification.expiresAt))
     entry.unavailableReason = ''
     entry.reason =
+      (result.latencyFallback ? '无有效测速样本，已按延迟在可行节点内回退' : '') ||
       (result.kept ? '保持当前节点（挑战者优势不足）' : '') ||
       (healthFallback ? '健康探测整体失败，已回退为全量候选' : '')
     entry.failCount = 0
+    entry.retryCount = 0
     applyMapping(domain, entry.chosen)
     evictDomains()
 
     const detail =
-      settings.metric === 'Latency'
-        ? `延迟 ${result.best.delay ?? '-'}ms`
+      settings.metric === 'Latency' || result.latencyFallback
+        ? `延迟 ${result.best.delay ?? '-'}ms${result.latencyFallback ? '（延迟回退）' : ''}`
         : `速度 ${Number(result.best.speedKbps || 0).toFixed(1)}KB/s，延迟 ${result.best.delay ?? '-'}ms，评分 ${Number.isFinite(result.best.score) ? Number(result.best.score).toFixed(1) : '-'}`
     log(
       'info',
@@ -3001,12 +3176,24 @@ export default (Plugin) => {
         id: 'ID_dbn_infonode',
         title: '信息节点关键词/正则',
         description:
-          '命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期」等节点参与测速。默认排除三项；清空后不排除任何信息节点。',
+          '命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期/距离下次重置」等节点参与测速。默认排除四项；清空后不排除任何信息节点。',
         key: 'InfoNodePattern',
         component: 'InputList',
         value: DAO_INFO_NODE_DEFAULT.slice(),
         options: [],
       })
+      const infoItem = next.configuration.find((item) => item && item.key === 'InfoNodePattern')
+      if (infoItem) {
+        infoItem.description =
+          '命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期/距离下次重置」等节点参与测速。默认排除四项；清空后不排除任何信息节点。'
+        // 老安装仍保存着 v2.1.0 的三项默认值时自动补齐；用户自定义过的列表不覆盖。
+        if (
+          Array.isArray(infoItem.value) &&
+          JSON.stringify(infoItem.value) === JSON.stringify(DAO_INFO_NODE_LEGACY)
+        ) {
+          infoItem.value = DAO_INFO_NODE_DEFAULT.slice()
+        }
+      }
       const metric = next.configuration.find((item) => item && item.key === 'MetricType')
       if (metric) {
         metric.options = ['延迟,Latency', '下载质量,Quality', '综合评分,Balanced']
@@ -3731,6 +3918,8 @@ export default (Plugin) => {
         entry.appliedAt = null
         entry.observedNode = null
         entry.unavailableReason = ''
+        entry.retryCount = 0
+        entry.failCount = 0
         applyMapping(domain, best.node)
         reused++
         continue
