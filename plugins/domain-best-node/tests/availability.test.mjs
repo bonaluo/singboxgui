@@ -34,6 +34,19 @@ const EXPORTED = [
   'recordTransportResult',
   'computeJob',
   'readConfig',
+  'markProvisional',
+  'provisionalStillValid',
+  'resolveFallbackUrltest',
+  'ensureFallbackFor',
+  'clearFallbackFor',
+  'buildFallbackContent',
+  'validateCachedEntries',
+  'rebuildFallbackMappings',
+  'applyMapping',
+  'pruneLoadedEvidence',
+  'prepareInjection',
+  'reconstructRuntimeFromConfig',
+  'loadState',
 ]
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -132,6 +145,8 @@ function createHarness({ proxies = {}, download } = {}) {
           size,
         }))
     },
+    StartServer: async () => {},
+    StopServer: async () => {},
     message,
     alert: () => {},
     confirm: async () => true,
@@ -170,8 +185,10 @@ function createHarness({ proxies = {}, download } = {}) {
   const closeTimers = () => {
     if (internals.runtime.saveTimer) clearTimeout(internals.runtime.saveTimer)
     if (internals.runtime.writeTimer) clearTimeout(internals.runtime.writeTimer)
+    if (internals.runtime.fallbackWriteTimer) clearTimeout(internals.runtime.fallbackWriteTimer)
     internals.runtime.saveTimer = 0
     internals.runtime.writeTimer = 0
+    internals.runtime.fallbackWriteTimer = 0
   }
 
   return { hooks, internals, Plugins, Plugin, files, setProxies, closeTimers }
@@ -779,4 +796,630 @@ test('entryStillValid 撤销没有新鲜 ok 证据的映射', () => {
   assert.equal(valid, false)
   assert.equal(state.domains['x.test'].status, 'stale')
   assert.equal(state.domains['x.test'].chosen, null)
+})
+
+const scopeOf = (outbound, chains = ['A', outbound]) => ({
+  kind: 'rule',
+  rule: 'test-rule',
+  outbound,
+  chains,
+  port: 443,
+  network: 'tcp',
+})
+
+test('markProvisional：宽限内保留 chosen，超期/blocked/节点缺失时不转', () => {
+  const { internals, Plugin } = createHarness()
+  const { runtime, state, markProvisional } = internals
+  Plugin.ProvisionalTTL = '60'
+  runtime.slots = { A: 0, B: 1 }
+  const now = Date.now()
+  const makeEntry = (expiresAt, cls = 'ok', chosen = 'A') => ({
+    domain: 'x.test',
+    status: 'active',
+    chosen,
+    lastChosen: null,
+    candidates: ['A', 'B'],
+    nodeAvailability: { A: { class: cls, expiresAt } },
+    expiresAt,
+  })
+
+  const freshEnough = makeEntry(now - 10 * 60 * 1000)
+  state.domains = { 'x.test': freshEnough }
+  assert.equal(markProvisional('x.test', freshEnough, now, ['A', 'B']), true)
+  assert.equal(freshEnough.status, 'provisional')
+  assert.equal(freshEnough.chosen, 'A')
+  assert.equal(freshEnough.provisionalUntil, now - 10 * 60 * 1000 + 60 * 60 * 1000)
+  // 幂等：重复调用不延长
+  const until = freshEnough.provisionalUntil
+  assert.equal(markProvisional('x.test', freshEnough, now, ['A', 'B']), true)
+  assert.equal(freshEnough.provisionalUntil, until)
+
+  // 超出宽限
+  const tooOld = makeEntry(now - 2 * 60 * 60 * 1000)
+  state.domains = { 'x.test': tooOld }
+  assert.equal(markProvisional('x.test', tooOld, now, ['A', 'B']), false)
+  assert.equal(tooOld.status, 'active')
+
+  // 最新证据已 blocked，不能临时沿用
+  const blocked = makeEntry(now - 60 * 1000, 'blocked')
+  state.domains = { 'x.test': blocked }
+  assert.equal(markProvisional('x.test', blocked, now, ['A', 'B']), false)
+
+  // 节点不在当前槽位
+  const missing = makeEntry(now - 60 * 1000)
+  runtime.slots = { B: 1 }
+  state.domains = { 'x.test': missing }
+  assert.equal(markProvisional('x.test', missing, now, ['A', 'B']), false)
+
+  // TTL=0 关闭
+  runtime.slots = { A: 0, B: 1 }
+  Plugin.ProvisionalTTL = '0'
+  const disabled = makeEntry(now - 60 * 1000)
+  state.domains = { 'x.test': disabled }
+  assert.equal(markProvisional('x.test', disabled, now, ['A', 'B']), false)
+})
+
+test('entryStillValid：宽限内证据过期转临时映射且不移除映射；超期才撤销', () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A'] },
+    A: { type: 'vmess' },
+  }
+  const { internals, Plugin, setProxies, closeTimers } = createHarness({ proxies })
+  setProxies(proxies)
+  const { runtime, state, entryStillValid } = internals
+  Plugin.ProvisionalTTL = '60'
+  runtime.slots = { A: 0 }
+  runtime.slotDomains = { 0: ['x.test'] }
+  const now = Date.now()
+  state.domains = {
+    'x.test': {
+      domain: 'x.test',
+      status: 'active',
+      chosen: 'A',
+      candidates: ['A'],
+      scope: scopeOf('🚀 节点选择'),
+      nodeAvailability: { A: { class: 'ok', expiresAt: now - 10 * 60 * 1000 } },
+    },
+  }
+
+  assert.equal(entryStillValid('x.test', state.domains['x.test'], now), false)
+  assert.equal(state.domains['x.test'].status, 'provisional')
+  assert.equal(state.domains['x.test'].chosen, 'A')
+  assert.ok(runtime.slotDomains[0].includes('x.test'))
+
+  const old = state.domains['x.test']
+  old.status = 'active'
+  old.nodeAvailability.A = { class: 'ok', expiresAt: now - 2 * 60 * 60 * 1000 }
+  assert.equal(entryStillValid('x.test', old, now), false)
+  assert.equal(old.status, 'stale')
+  assert.equal(old.chosen, null)
+  assert.ok(!runtime.slotDomains[0].includes('x.test'))
+  closeTimers()
+})
+
+test('validateCachedEntries：可复活允许清单内的 stale，规则变化/blocked 不复活', () => {
+  const config = {
+    outbounds: [
+      { tag: '🚀 节点选择', type: 'selector', outbounds: ['A'] },
+      { tag: 'A', type: 'vmess' },
+    ],
+    route: { rules: [], final: '🚀 节点选择' },
+  }
+  const { internals, Plugin, closeTimers } = createHarness()
+  const { runtime, state, validateCachedEntries } = internals
+  Plugin.ProvisionalTTL = '60'
+  runtime.slots = { A: 0 }
+  const now = Date.now()
+  const base = {
+    metric: 'Quality',
+    chosen: null,
+    lastChosen: 'A',
+    scope: scopeOf('🚀 节点选择'),
+    nodeAvailability: { A: { class: 'ok', expiresAt: now - 5 * 60 * 1000 } },
+    expiresAt: 0,
+  }
+  state.domains = {
+    'resurrect.test': { ...base, domain: 'resurrect.test', status: 'stale', reason: '可用性证据已过期，等待重新计算' },
+    'rule-changed.test': { ...base, domain: 'rule-changed.test', status: 'stale', reason: '规则或候选范围已变化，等待重新计算' },
+    'blocked.test': {
+      ...base,
+      domain: 'blocked.test',
+      status: 'active',
+      chosen: 'A',
+      nodeAvailability: { A: { class: 'blocked', expiresAt: now - 5 * 60 * 1000 } },
+    },
+  }
+
+  const result = validateCachedEntries(config)
+  assert.equal(result.provisional, 1)
+  assert.ok(result.dropped.includes('blocked.test'))
+  assert.equal(state.domains['resurrect.test'].status, 'provisional')
+  assert.equal(state.domains['resurrect.test'].chosen, 'A')
+  assert.equal(state.domains['rule-changed.test'].status, 'stale')
+  assert.equal(state.domains['blocked.test'].status, 'stale')
+  closeTimers()
+})
+
+test('resolveFallbackUrltest：目标自身 urltest 跳过，BFS 找第一个嵌套 urltest', () => {
+  const { internals } = createHarness()
+  const { runtime, resolveFallbackUrltest } = internals
+  runtime.fallbackSlots = { '🎈 自动选择': 0, U2: 1 }
+  const proxies = {
+    '🚀 节点选择': { type: 'Selector', all: ['手动选择', '🎈 自动选择'] },
+    手动选择: { type: 'Selector', all: ['A', '🎈 自动选择'] },
+    '🎈 自动选择': { type: 'URLTest', all: ['A'] },
+    A: { type: 'vmess' },
+    U2: { type: 'URLTest', all: ['B'] },
+    B: { type: 'vmess' },
+    无测速组: { type: 'Selector', all: ['A'] },
+  }
+  assert.equal(resolveFallbackUrltest(scopeOf('🚀 节点选择'), proxies), '🎈 自动选择')
+  assert.equal(resolveFallbackUrltest(scopeOf('手动选择'), proxies), '🎈 自动选择')
+  assert.equal(resolveFallbackUrltest(scopeOf('🎈 自动选择'), proxies), '')
+  assert.equal(resolveFallbackUrltest(scopeOf('无测速组'), proxies), '')
+  assert.equal(resolveFallbackUrltest(scopeOf('不存在'), proxies), '')
+})
+
+test('ensureFallbackFor：无有效映射时加入先行组，applyMapping 后清除', () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'Selector', all: ['🎈 自动选择'] },
+    '🎈 自动选择': { type: 'URLTest', all: ['A'] },
+    A: { type: 'vmess' },
+  }
+  const { internals, setProxies, closeTimers } = createHarness({ proxies })
+  setProxies(proxies)
+  const { runtime, state, ensureFallbackFor, applyMapping } = internals
+  runtime.injected = true
+  runtime.fallbackInjected = true
+  runtime.fallbackSlots = { '🎈 自动选择': 0 }
+  runtime.fallbackNodes = { 0: '🎈 自动选择' }
+  runtime.fallbackDomains = { 0: [] }
+  runtime.slots = { A: 0 }
+  runtime.slotDomains = { 0: [] }
+  state.paused = false
+  state.domains = {
+    'new.test': {
+      domain: 'new.test',
+      status: 'stale',
+      chosen: null,
+      scope: scopeOf('🚀 节点选择'),
+    },
+  }
+
+  assert.equal(ensureFallbackFor('new.test', state.domains['new.test'].scope), '🎈 自动选择')
+  assert.ok(runtime.fallbackDomains[0].includes('new.test'))
+  assert.equal(state.domains['new.test'].fallbackTag, '🎈 自动选择')
+
+  applyMapping('new.test', 'A')
+  assert.ok(!runtime.fallbackDomains[0].includes('new.test'))
+  assert.equal(state.domains['new.test'].fallbackTag, '')
+
+  // unavailable 不先行
+  state.domains['blocked.test'] = {
+    domain: 'blocked.test',
+    status: 'unavailable',
+    chosen: null,
+    scope: scopeOf('🚀 节点选择'),
+  }
+  assert.equal(ensureFallbackFor('blocked.test', state.domains['blocked.test'].scope), '')
+  assert.ok(!runtime.fallbackDomains[0].includes('blocked.test'))
+  closeTimers()
+})
+
+test('buildFallbackContent：去重排序，排除已映射/不可用条目，保留排队中的新域名', () => {
+  const { internals } = createHarness()
+  const { runtime, state, buildFallbackContent } = internals
+  runtime.fallbackDomains = { 0: ['b.test', 'a.test', 'a.test', 'mapped.test', 'gone.test', 'down.test'] }
+  state.domains = {
+    'a.test': { domain: 'a.test', status: 'pending', chosen: null },
+    'b.test': { domain: 'b.test', status: 'stale', chosen: null },
+    'mapped.test': { domain: 'mapped.test', status: 'active', chosen: 'A' },
+    'down.test': { domain: 'down.test', status: 'unavailable', chosen: null },
+  }
+  const parsed = JSON.parse(buildFallbackContent(0))
+  // gone.test 是已加入先行列表、但 computeJob 尚未创建 entry 的新域名
+  assert.deepEqual(parsed.rules[0].domain, ['a.test', 'b.test', 'gone.test'])
+})
+
+test('pruneLoadedEvidence：保留 chosen 的宽限内过期 ok 证据，其余照旧清理', () => {
+  const { internals, Plugin } = createHarness()
+  const { state, pruneLoadedEvidence, runtime } = internals
+  Plugin.ProvisionalTTL = '60'
+  runtime.slots = { A: 0 }
+  const now = Date.now()
+  state.domains = {
+    'x.test': {
+      domain: 'x.test',
+      status: 'active',
+      chosen: 'A',
+      nodeAvailability: {
+        A: { class: 'ok', expiresAt: now - 10 * 60 * 1000, reason: '' },
+        B: { class: 'ok', expiresAt: now - 10 * 60 * 1000, reason: '' },
+      },
+    },
+    'y.test': {
+      domain: 'y.test',
+      status: 'stale',
+      reason: '规则或候选范围已变化，等待重新计算',
+      lastChosen: 'A',
+      nodeAvailability: {
+        A: { class: 'ok', expiresAt: now - 10 * 60 * 1000, reason: '' },
+      },
+    },
+  }
+  const removed = pruneLoadedEvidence()
+  assert.equal(removed, 2)
+  assert.ok(state.domains['x.test'].nodeAvailability.A)
+  assert.equal(state.domains['x.test'].nodeAvailability.B, undefined)
+  assert.equal(state.domains['y.test'].nodeAvailability.A, undefined)
+})
+
+
+test('prepareInjection：节点规则在前、先行规则在后；临时映射进 rs，failed 域名预填 fb', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'Selector', all: ['手动选择', '🎈 自动选择'], now: '手动选择' },
+    手动选择: { type: 'Selector', all: ['A'], now: 'A' },
+    '🎈 自动选择': { type: 'URLTest', all: ['A'] },
+    A: { type: 'vmess', __slot: 0 },
+  }
+  const { internals, setProxies, Plugin, files } = createHarness({ proxies })
+  setProxies(proxies)
+  Plugin.MetricType = 'Quality'
+  const { state, prepareInjection } = internals
+  const now = Date.now()
+  state.domains = {
+    'prov.test': {
+      domain: 'prov.test',
+      status: 'active',
+      chosen: 'A',
+      metric: 'Quality',
+      scope: scopeOf('🚀 节点选择'),
+      candidates: ['A'],
+      fingerprint: '',
+      expiresAt: now - 5 * 60 * 1000,
+      nodeAvailability: { A: { class: 'ok', expiresAt: now - 5 * 60 * 1000 } },
+    },
+    'stale.test': {
+      domain: 'stale.test',
+      status: 'failed',
+      chosen: null,
+      metric: 'Quality',
+      retryAt: 0,
+      scope: scopeOf('🚀 节点选择'),
+      candidates: ['A'],
+      fingerprint: '',
+      nodeAvailability: {},
+    },
+  }
+  const config = {
+    outbounds: [
+      { tag: '🚀 节点选择', type: 'selector', outbounds: ['手动选择', '🎈 自动选择'] },
+      { tag: '手动选择', type: 'selector', outbounds: ['A'] },
+      { tag: '🎈 自动选择', type: 'urltest', outbounds: ['A'] },
+      { tag: 'A', type: 'vmess', server: 'example.com', server_port: 443 },
+    ],
+    inbounds: [],
+    route: {
+      rules: [{ action: 'route', domain: ['existing.test'], outbound: 'direct' }],
+      rule_set: [],
+      final: '🚀 节点选择',
+    },
+  }
+
+  const result = await prepareInjection(config, null)
+  const ruleTags = result.route.rules.map((rule) => (rule.rule_set || [])[0]).filter(Boolean)
+  const nodeIdx = ruleTags.findIndex((tag) => /-rs-\d+$/.test(tag))
+  const fbIdx = ruleTags.findIndex((tag) => /-rs-fb-\d+$/.test(tag))
+  assert.ok(nodeIdx >= 0 && fbIdx > nodeIdx, '节点规则必须排在先行规则之前')
+
+  const fbRule = result.route.rules.find((rule) => /-rs-fb-\d+$/.test(String((rule.rule_set || [])[0])))
+  assert.equal(fbRule.outbound, '🎈 自动选择')
+  assert.equal(fbRule.clash_mode, 'rule')
+  assert.equal(fbRule.network, 'tcp')
+
+  const rsFile = [...files.entries()].find(([file]) => /\/rs-0\.json$/.test(file))
+  assert.ok(rsFile)
+  assert.ok(JSON.parse(rsFile[1]).rules[0].domain.includes('prov.test'))
+  const fbFile = [...files.entries()].find(([file]) => /\/fb-0\.json$/.test(file))
+  assert.ok(fbFile)
+  assert.ok(JSON.parse(fbFile[1]).rules[0].domain.includes('stale.test'))
+})
+
+test('prepareInjection：关闭 UrltestFallback 时不生成先行规则与规则集', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'Selector', all: ['🎈 自动选择'], now: '🎈 自动选择' },
+    '🎈 自动选择': { type: 'URLTest', all: ['A'] },
+    A: { type: 'vmess', __slot: 0 },
+  }
+  const { internals, setProxies, Plugin, files } = createHarness({ proxies })
+  setProxies(proxies)
+  Plugin.UrltestFallback = false
+  const config = {
+    outbounds: [
+      { tag: '🚀 节点选择', type: 'selector', outbounds: ['🎈 自动选择'] },
+      { tag: '🎈 自动选择', type: 'urltest', outbounds: ['A'] },
+      { tag: 'A', type: 'vmess', server: 'example.com', server_port: 443 },
+    ],
+    inbounds: [],
+    route: { rules: [], rule_set: [], final: '🚀 节点选择' },
+  }
+  const result = await internals.prepareInjection(config, null)
+  assert.equal(result.route.rules.some((rule) => /-rs-fb-\d+$/.test(String((rule.rule_set || [])[0]))), false)
+  assert.equal([...files.keys()].some((file) => /\/fb-\d+\.json$/.test(file)), false)
+})
+
+test('computeJob：provisional 刷新成功后转 active 并清空临时字段', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+  }
+  const { internals, closeTimers, setProxies } = createHarness({
+    proxies,
+    download: async ({ url, headers }) => {
+      if (url.includes('gstatic.com')) return { status: 204 }
+      const range = String(headers?.Range || '')
+      if (range.includes('bytes=0-2047')) return { status: 200, bytes: 2 * 1024 }
+      return { status: 200, bytes: 128 * 1024 }
+    },
+  })
+  setProxies(proxies)
+  const { runtime, state } = internals
+  runtime.loaded = true
+  runtime.injected = true
+  runtime.disposed = false
+  runtime.stopRequested = false
+  runtime.prefix = 'dao'
+  runtime.requireAuth = true
+  runtime.authPass = 'test-pass'
+  runtime.testPort = 20124
+  runtime.slots = { A: 0 }
+  runtime.slotNodes = { 0: 'A' }
+  runtime.slotDomains = { 0: ['prov.test'] }
+  runtime.fallbackDomains = {}
+  runtime.fallbackInjected = false
+  state.paused = false
+  state.nodeHealth = {}
+  state.nodeStats = {}
+  const now = Date.now()
+  state.domains = {
+    'prov.test': {
+      domain: 'prov.test',
+      status: 'provisional',
+      chosen: 'A',
+      metric: 'Quality',
+      candidates: ['A'],
+      scope: scopeOf('🚀 节点选择', ['A', '🚀 节点选择']),
+      nodeAvailability: { A: { class: 'ok', expiresAt: now - 60 * 1000 } },
+      provisionalUntil: now + 60 * 60 * 1000,
+      expiresAt: now - 60 * 1000,
+    },
+  }
+
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ delay: 20 }) })
+  // 记录 status 的全部写入，验证 provisional 刷新期间不会被改成 pending
+  const observed = state.domains['prov.test']
+  const statusWrites = []
+  let statusValue = observed.status
+  Object.defineProperty(observed, 'status', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return statusValue
+    },
+    set(value) {
+      statusWrites.push(value)
+      statusValue = value
+    },
+  })
+  try {
+    await internals.computeJob({
+      domain: 'prov.test',
+      scope: state.domains['prov.test'].scope,
+      force: true,
+    })
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+
+  const entry = state.domains['prov.test']
+  assert.deepEqual(statusWrites, ['active'])
+  assert.equal(entry.status, 'active')
+  assert.equal(entry.chosen, 'A')
+  assert.equal(entry.provisionalUntil, 0)
+  assert.equal(entry.provisionalAt, 0)
+  assert.ok(runtime.slotDomains[0].includes('prov.test'))
+})
+
+test('ensureFallbackFor：链路中存在手动固定的 Selector 时不先行', () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'Selector', all: ['手动选择'] },
+    手动选择: { type: 'Selector', all: ['A', 'B'], now: 'B' },
+    A: { type: 'vmess' },
+    B: { type: 'vmess' },
+    '🎈 自动选择': { type: 'URLTest', all: ['A'] },
+  }
+  const { internals, setProxies, closeTimers } = createHarness({ proxies })
+  setProxies(proxies)
+  const { runtime, state, ensureFallbackFor } = internals
+  runtime.injected = true
+  runtime.fallbackInjected = true
+  runtime.fallbackSlots = { '🎈 自动选择': 0 }
+  runtime.fallbackNodes = { 0: '🎈 自动选择' }
+  runtime.fallbackDomains = { 0: [] }
+  state.paused = false
+  state.domains = {
+    'pinned.test': {
+      domain: 'pinned.test',
+      status: 'stale',
+      chosen: null,
+      // 手动选择被固定到 B（非默认项），按 chain 策略应跳过该域名
+      scope: scopeOf('🚀 节点选择', ['B', '手动选择', '🚀 节点选择']),
+    },
+  }
+  assert.equal(ensureFallbackFor('pinned.test', state.domains['pinned.test'].scope), '')
+  assert.equal(runtime.fallbackDomains[0].length, 0)
+  closeTimers()
+})
+
+test('restart load：保留宽限内过期 ok 证据，并在注入校验时转 provisional', async () => {
+  const { internals, Plugin, closeTimers, files } = createHarness()
+  Plugin.ProvisionalTTL = '60'
+  const now = Date.now()
+  files.set(
+    'data/third/domain-best-node/state.json',
+    JSON.stringify({
+      version: 2,
+      statsVersion: 2,
+      savedAt: now,
+      paused: false,
+      routeHash: '',
+      domains: {
+        'restart.test': {
+          domain: 'restart.test',
+          status: 'active',
+          chosen: 'A',
+          metric: 'Quality',
+          scope: scopeOf('🚀 节点选择'),
+          candidates: ['A'],
+          fingerprint: '',
+          nodeAvailability: { A: { class: 'ok', expiresAt: now - 10 * 60 * 1000 } },
+          expiresAt: now - 10 * 60 * 1000,
+        },
+      },
+      logs: [],
+      archived: [],
+      nodeHealth: {},
+      nodeStats: {},
+    }),
+  )
+
+  await internals.loadState()
+  assert.ok(
+    internals.state.domains['restart.test'].nodeAvailability.A,
+    '加载时不能删除宽限内 chosen 的过期 ok 证据',
+  )
+  internals.runtime.slots = { A: 0 }
+  const config = {
+    outbounds: [
+      { tag: '🚀 节点选择', type: 'selector', outbounds: ['A'] },
+      { tag: 'A', type: 'vmess' },
+    ],
+    route: { rules: [], final: '🚀 节点选择' },
+  }
+  const result = internals.validateCachedEntries(config)
+  assert.equal(result.provisional, 1)
+  assert.equal(internals.state.domains['restart.test'].status, 'provisional')
+  assert.equal(internals.state.domains['restart.test'].chosen, 'A')
+  closeTimers()
+})
+
+test('provisionalStillValid：未注入/槽位未就绪时先保留临时映射', () => {
+  const { internals } = createHarness()
+  const { runtime, state, provisionalStillValid } = internals
+  const now = Date.now()
+  state.domains = {
+    'x.test': {
+      domain: 'x.test',
+      status: 'provisional',
+      chosen: 'A',
+      provisionalUntil: now + 60 * 60 * 1000,
+      scope: scopeOf('🚀 节点选择'),
+      nodeAvailability: { A: { class: 'ok', expiresAt: now - 60 * 1000 } },
+    },
+  }
+  runtime.injected = false
+  runtime.slots = {}
+  assert.equal(provisionalStillValid('x.test', state.domains['x.test'], now), true)
+  runtime.injected = true
+  assert.equal(provisionalStillValid('x.test', state.domains['x.test'], now), true)
+  runtime.slots = { B: 1 }
+  assert.equal(provisionalStillValid('x.test', state.domains['x.test'], now), false)
+})
+
+test('invalidateEntry：把当前 chosen 提升为 lastChosen，避免复活到更早节点', () => {
+  const { internals } = createHarness()
+  const { runtime, state, invalidateEntry } = internals
+  runtime.slotDomains = {}
+  state.domains = {
+    'x.test': { domain: 'x.test', status: 'active', chosen: 'B', lastChosen: 'A' },
+  }
+  invalidateEntry('x.test', state.domains['x.test'], 'test')
+  const entry = state.domains['x.test']
+  assert.equal(entry.lastChosen, 'B')
+  assert.equal(entry.chosen, null)
+  assert.equal(entry.status, 'stale')
+})
+
+test('rebuildFallbackMappings：proxies 未就绪时不清空现有先行列表', () => {
+  const { internals } = createHarness()
+  const { runtime, state, rebuildFallbackMappings } = internals
+  runtime.injected = true
+  runtime.fallbackInjected = true
+  runtime.fallbackSlots = { '🎈 自动选择': 0 }
+  runtime.fallbackNodes = { 0: '🎈 自动选择' }
+  runtime.fallbackDomains = { 0: ['x.test'] }
+  state.paused = false
+  state.domains = {
+    'x.test': { domain: 'x.test', status: 'stale', chosen: null, scope: scopeOf('🚀 节点选择') },
+  }
+  assert.equal(rebuildFallbackMappings({}), 0)
+  assert.deepEqual(runtime.fallbackDomains[0], ['x.test'])
+})
+
+test('computeJob：scopeInvalid 条目不按旧 scope 计算，也不清除标记', async () => {
+  const { internals, closeTimers } = createHarness()
+  const { runtime, state, computeJob } = internals
+  runtime.loaded = true
+  runtime.injected = true
+  runtime.slots = { A: 0 }
+  runtime.testPort = 20124
+  state.domains = {
+    'x.test': {
+      domain: 'x.test',
+      status: 'stale',
+      chosen: null,
+      refreshing: true,
+      scopeInvalid: true,
+      scope: scopeOf('🚀 节点选择'),
+    },
+  }
+  await computeJob({ domain: 'x.test', scope: state.domains['x.test'].scope, force: true })
+  closeTimers()
+  const entry = state.domains['x.test']
+  assert.equal(entry.status, 'stale')
+  assert.equal(entry.refreshing, false)
+  assert.equal(entry.scopeInvalid, true)
+})
+
+test('reconstructRuntimeFromConfig：同时恢复节点槽位与先行槽位', async () => {
+  const { internals, files, closeTimers } = createHarness()
+  const config = {
+    outbounds: [],
+    inbounds: [
+      {
+        tag: 'dao-test-in',
+        listen_port: 20124,
+        users: [{ username: 'daou0', password: 'test-pass' }],
+      },
+    ],
+    route: {
+      rules: [
+        { action: 'route', auth_user: 'daou0', outbound: 'A' },
+        { action: 'route', clash_mode: 'rule', rule_set: ['dao-rs-0'], outbound: 'A' },
+        { action: 'route', clash_mode: 'rule', rule_set: ['dao-rs-fb-0'], outbound: '🎈 自动选择' },
+      ],
+      rule_set: [],
+    },
+  }
+  files.set('data/sing-box/config.json', JSON.stringify(config))
+
+  const ok = await internals.reconstructRuntimeFromConfig()
+  closeTimers()
+  assert.equal(ok, true)
+  assert.deepEqual(internals.runtime.slots, { A: 0 })
+  assert.deepEqual(internals.runtime.fallbackSlots, { '🎈 自动选择': 0 })
+  assert.equal(internals.runtime.fallbackInjected, true)
+  assert.equal(internals.runtime.testPort, 20124)
 })

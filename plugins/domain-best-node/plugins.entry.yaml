@@ -2,9 +2,9 @@
 # 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
 - id: domain-best-node
   name: 域名最优节点
-  version: v2.1.1
+  version: v2.2.0
   group: Extensions
-  description: 按完整域名选择「对该站点真实可用且最快」的境外出站节点；先对全部候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。候选范围为规则目标出站组的递归闭包，支持 local 规则集热更新与节点健康分层。
+  description: 按完整域名选择「对该站点真实可用且最快」的境外出站节点；先对全部候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。v2.2.0 新增临时映射（证据过期后宽限期内沿用上次节点）与 urltest 先行出站（未算出结果时先走「自动选择」子组），显著缩短首次连接等待。候选范围为规则目标出站组的递归闭包，支持 local 规则集热更新与节点健康分层。
   tags:
     - 功能扩展
     - 提升体验
@@ -54,6 +54,20 @@
       key: CacheTTL
       component: Input
       value: "60"
+      options: []
+    - id: ID_dbn_provisional
+      title: 临时映射宽限（分钟）
+      description: 选中节点的可用性证据 15 分钟后过期。宽限期内仍沿用上次选中的节点（首次访问不再回退到原路由），后台重算完成后再切换或撤销；0 = 关闭。默认 1440（24 小时），从证据过期时刻起算。
+      key: ProvisionalTTL
+      component: Input
+      value: "1440"
+      options: []
+    - id: ID_dbn_urlfallback
+      title: urltest 先行出站
+      description: 域名尚未算出结果时，先路由到原规则目标闭包里的第一个 urltest 子组（如「🎈 自动选择」）。只对已发现域名的后续连接生效；全新域名的第一条连接无法改道。修改后需重启内核。
+      key: UrltestFallback
+      component: Switch
+      value: true
       options: []
     - id: ID_dbn_latconc
       title: 延迟测试并发数

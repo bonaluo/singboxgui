@@ -1,5 +1,5 @@
 /**
- * 域名最优节点（Domain Best Node）v2.1.1
+ * 域名最优节点（Domain Best Node）v2.2.0
  *
  * 目标：为每个访问域名挑选「对该站点真实可用且最快」的境外出站节点。
  * 可用性优先（availability-first）：延迟低、带宽高但对本站点返回 403 的节点不是最优。
@@ -16,12 +16,18 @@
  *     2xx 对照时才升级为 blocked。
  *  4. 可行集 F = 新鲜 ok 且未被 blocked≥中 排除的候选。延迟/吞吐只在 F 内排序；
  *     F 为空时不固定、不按延迟猜测、撤销无新鲜 ok 证据的旧映射，回退原路由。
- *  5. 每个节点对应一个本地规则集文件 data/third/<id>/rulesets/rs-<slot>.json，
+ *  5. 首次连接加速（v2.2.0）：
+ *       - 临时映射：可用性证据过期但仍在 ProvisionalTTL 宽限内时，继续沿用上次
+ *         选中的节点（provisional），期间后台重算，完成后再切换或撤销。
+ *       - 先行出站：域名尚未算出结果时，先路由到原规则目标闭包里的 urltest
+ *         子组（如「🎈 自动选择」），规则集文件为 rulesets/fb-<slot>.json。
+ *  6. 每个节点对应一个本地规则集文件 data/third/<id>/rulesets/rs-<slot>.json，
  *     sing-box 使用 local 规则集并自动热加载（文件变化约 100ms 内生效）。
- *  6. onBeforeCoreStart 注入：
+ *  7. onBeforeCoreStart 注入：
  *       - 一个 mixed 测速入口（127.0.0.1，每节点一个 users 用户名）
  *       - auth_user → 节点 的测速路由
  *       - local 规则集定义与「域名 → 节点」节点路由
+ *       - 每个 urltest 组一条「先行路由」（排在节点路由之后）
  *
  * 安全兜底：
  *  - 注入过程任何异常都回退原配置，不会导致内核启动失败。
@@ -29,7 +35,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.1.1'
+const DAO_PLUGIN_VERSION = 'v2.2.0'
 const DAO_STATS_VERSION = 2
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
@@ -63,6 +69,14 @@ const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 const DAO_METRIC_TEXT = { Latency: '延迟', Quality: '下载质量', Balanced: '综合评分' }
+const DAO_ENTRY_STATUS_TEXT = {
+  active: '缓存有效',
+  provisional: '临时沿用上次节点',
+  stale: '已过期',
+  pending: '计算中',
+  failed: '失败',
+  unavailable: '无可行节点',
+}
 const DAO_GROUP_TYPES = new Set(['selector', 'urltest'])
 const DAO_NON_PROXY_TYPES = new Set(['direct', 'block', 'dns'])
 const DAO_CONFIDENCE_RANK = { low: 1, medium: 2, high: 3 }
@@ -85,7 +99,20 @@ const DAO_EMPTY_REASON_TEXT = {
   'no-valid-sample': '有可用节点，但没有有效测速样本',
 }
 
+// 可用性证据过期后允许转「临时映射」的条目前置原因：
+// 只接受证据过期/内核或监控停止/计算超时等路径，规则变化、节点不存在、无可行节点一律不复活。
+const DAO_PROVISIONAL_REASON = '可用性证据已过期，暂时沿用上次节点'
+const DAO_PROVISIONAL_RESURRECT_REASONS = new Set([
+  '选中节点没有新鲜的可用性证据',
+  '可用性证据已过期，等待重新计算',
+  '内核已停止，等待重新计算',
+  '监控已停止，等待重新计算',
+  '计算超时，等待重新计算',
+  DAO_PROVISIONAL_REASON,
+])
+
 const DAO_SKIP_TEXT = {
+  'fallback-rule': '命中先行规则，但缺少原链路信息',
   'no-host': '无域名',
   'ignorable-host': '本地/内网/IP 域名',
   'direct-or-block': '直连或拒绝节点',
@@ -98,6 +125,7 @@ const DAO_SKIP_TEXT = {
   'no-group': '链路中没有可用的出站组',
   'no-candidates': '没有可用候选节点',
   'not-injected': '内核尚未注入分流规则',
+  'proxies-not-ready': '内核代理列表尚未就绪',
   'rule-changed': '规则或候选范围已变化，等待重新计算',
   'group-missing': '目标出站组已不存在',
   'health-failed': '所有候选节点健康探测失败',
@@ -152,6 +180,16 @@ export default (Plugin) => {
     lastWritten: {},
     writeTimer: 0,
     writeDirty: new Set(),
+
+    // urltest 先行出站：每个 urltest 组一个待定规则集
+    fallbackSlots: {},
+    fallbackNodes: {},
+    fallbackDomains: {},
+    lastFallbackWritten: {},
+    fallbackWriteTimer: 0,
+    fallbackWriteDirty: new Set(),
+    // 当前内核配置里是否真的注入了 fb 规则；热重载到旧内核时为 false，禁止写先行文件
+    fallbackInjected: false,
 
     injected: false,
     injectedAt: 0,
@@ -212,6 +250,10 @@ export default (Plugin) => {
       autoStartup: Plugin.AutoStartup === true,
       metric,
       ttlMs: toNumber(Plugin.CacheTTL, 60, 1, 1440) * 60 * 1000,
+      // 可用性证据过期后，最多沿用上次选中节点多久（0 = 关闭临时映射）
+      provisionalTtlMs: toNumber(Plugin.ProvisionalTTL, 1440, 0, 10080) * 60 * 1000,
+      // 未算出结果时是否先路由到规则目标闭包里的 urltest 子组；旧安装缺省开启
+      urltestFallback: !(Plugin.UrltestFallback === false || Plugin.UrltestFallback === 'false'),
       latencyConcurrency: toNumber(Plugin.LatencyConcurrency, 8, 1, 32),
       latencyTimeout: toNumber(Plugin.LatencyTimeout, 3000, 500, 15000),
       qualitySampleMs: toNumber(Plugin.QualitySampleMs, 3000, 1000, 15000),
@@ -529,6 +571,9 @@ export default (Plugin) => {
             if (entry.chosen) entry.lastChosen = entry.chosen
             entry.chosen = null
             entry.verification = null
+            entry.provisionalUntil = 0
+            entry.provisionalAt = 0
+            entry.fallbackTag = ''
             entry.status = 'stale'
             entry.expiresAt = 0
             text = JSON.stringify(trimmed)
@@ -579,6 +624,10 @@ export default (Plugin) => {
       availability: raw.availability && typeof raw.availability === 'object' ? raw.availability : null,
       lastChosen: raw.lastChosen || null,
       unavailableReason: raw.unavailableReason || '',
+      provisionalUntil: Number(raw.provisionalUntil) || 0,
+      provisionalAt: Number(raw.provisionalAt) || 0,
+      fallbackTag: raw.fallbackTag || '',
+      scopeInvalid: !!raw.scopeInvalid,
       groupId: raw.groupId || null,
       groupLocked: !!raw.groupLocked,
     }
@@ -728,18 +777,39 @@ export default (Plugin) => {
     }
   }
 
-  /** 加载时清掉已过期与迁移遗留的 legacy_unknown 证据，缩小状态文件并避免过期证据继续占位。 */
+  /**
+   * 加载时清掉已过期与迁移遗留的 legacy_unknown 证据，缩小状态文件。
+   * 例外：chosen/lastChosen 的过期 ok 证据若仍在 ProvisionalTTL 宽限内必须保留，
+   * 否则重启后 markProvisional 拿不到 expiresAt，「沿用上次节点」在重启场景失效。
+   */
   const pruneLoadedEvidence = () => {
     const now = Date.now()
+    const ttl = readConfig().provisionalTtlMs
     let removed = 0
     for (const entry of Object.values(state.domains)) {
       const map = entry?.nodeAvailability
       if (!map || typeof map !== 'object') continue
+      const provisionalNode =
+        ttl > 0 &&
+        !entry.scopeInvalid &&
+        ['active', 'provisional', 'stale'].includes(entry.status) &&
+        (entry.status !== 'stale' || DAO_PROVISIONAL_RESURRECT_REASONS.has(String(entry.reason || '')))
+          ? entry.chosen || entry.lastChosen
+          : ''
       for (const [node, ev] of Object.entries(map)) {
-        if (!ev || String(ev.reason || '').startsWith('legacy_unknown') || Number(ev.expiresAt) <= now) {
-          delete map[node]
-          removed++
-        }
+        const expired =
+          !ev || String(ev.reason || '').startsWith('legacy_unknown') || Number(ev.expiresAt) <= now
+        if (!expired) continue
+        const keepForProvisional =
+          !!provisionalNode &&
+          node === provisionalNode &&
+          !!ev &&
+          ev.class === 'ok' &&
+          !String(ev.reason || '').startsWith('legacy_unknown') &&
+          Number(ev.expiresAt) + ttl > now
+        if (keepForProvisional) continue
+        delete map[node]
+        removed++
       }
     }
     return removed
@@ -768,6 +838,10 @@ export default (Plugin) => {
         entry.availability = entry.availability && typeof entry.availability === 'object' ? entry.availability : null
         entry.lastChosen = entry.lastChosen || null
         entry.unavailableReason = entry.unavailableReason || ''
+        entry.provisionalUntil = Number(entry.provisionalUntil) || 0
+        entry.provisionalAt = Number(entry.provisionalAt) || 0
+        entry.fallbackTag = entry.fallbackTag || ''
+        entry.scopeInvalid = !!entry.scopeInvalid
         if (Array.isArray(entry.results) && entry.results.length > DAO_MAX_RESULTS) {
           entry.results = entry.results.slice(0, DAO_MAX_RESULTS)
         }
@@ -841,7 +915,10 @@ export default (Plugin) => {
       .filter((domain) => {
         const entry = state.domains[domain]
         if (!entry || !entry.chosen) return false
-        if (entry.status !== 'active' && entry.status !== 'pending') return false
+        if (entry.scopeInvalid) return false
+        if (entry.status !== 'active' && entry.status !== 'pending' && entry.status !== 'provisional') {
+          return false
+        }
         return runtime.slots[entry.chosen] === slot
       })
       .sort()
@@ -890,9 +967,243 @@ export default (Plugin) => {
     }, 300)
   }
 
+  // ---------------------------------------------------------------------------
+  // urltest 先行出站（未算出结果时先走规则目标闭包里的 urltest 子组）
+  // ---------------------------------------------------------------------------
+
+  const fallbackFilePath = (slot) => `${RULESET_DIR}/fb-${slot}.json`
+
+  /** 先行规则集只保留「还没有可用映射」的域名；失效条目不会继续劫持路由 */
+  const buildFallbackContent = (slot) => {
+    const domains = [...new Set(runtime.fallbackDomains[slot] || [])]
+      .filter((domain) => {
+        const entry = state.domains[domain]
+        // 新域名在 computeJob 开始前还没有 entry，需要保留先行写入
+        if (!entry) return true
+        if (entry.scopeInvalid) return false
+        if (entry.chosen && (entry.status === 'active' || entry.status === 'provisional')) return false
+        if (!['pending', 'stale', 'failed'].includes(entry.status)) return false
+        return true
+      })
+      .sort()
+    return JSON.stringify({ version: 1, rules: domains.length ? [{ domain: domains }] : [] })
+  }
+
+  const writeFallbackFile = async (slot, force) => {
+    const content = buildFallbackContent(slot)
+    if (!force && runtime.lastFallbackWritten[slot] === content) return true
+    const path = fallbackFilePath(slot)
+    const tmp = `${path}.tmp`
+    try {
+      await Plugins.WriteFile(tmp, content)
+      await Plugins.MoveFile(tmp, path)
+      runtime.lastFallbackWritten[slot] = content
+      return true
+    } catch (error) {
+      try {
+        await Plugins.WriteFile(path, content)
+        runtime.lastFallbackWritten[slot] = content
+        return true
+      } catch (inner) {
+        log('warn', `写入先行规则集 fb-${slot} 失败：${inner?.message || inner || error?.message || error}`)
+        return false
+      }
+    }
+  }
+
+  const writeFallbackFiles = async (slots, force) => {
+    await Plugins.MakeDir(RULESET_DIR).catch(() => {})
+    for (const slot of slots) {
+      await writeFallbackFile(slot, force)
+    }
+  }
+
+  const scheduleFallbackWrite = (slots) => {
+    if (runtime.disposed) return
+    for (const slot of slots) runtime.fallbackWriteDirty.add(slot)
+    if (runtime.fallbackWriteTimer) return
+    runtime.fallbackWriteTimer = setTimeout(async () => {
+      runtime.fallbackWriteTimer = 0
+      const pending = [...runtime.fallbackWriteDirty]
+      runtime.fallbackWriteDirty.clear()
+      await writeFallbackFiles(pending, false)
+    }, 300)
+  }
+
+  /** 从所有先行规则集中移除域名（全局互斥），返回是否发生变化 */
+  const clearFallbackFor = (domain) => {
+    const touched = []
+    for (const [key, list] of Object.entries(runtime.fallbackDomains)) {
+      if (!Array.isArray(list)) continue
+      const index = list.indexOf(domain)
+      if (index !== -1) {
+        list.splice(index, 1)
+        touched.push(Number(key))
+      }
+    }
+    const entry = state.domains[domain]
+    if (entry && entry.fallbackTag) entry.fallbackTag = ''
+    if (touched.length) scheduleFallbackWrite(touched)
+    return touched.length > 0
+  }
+
+  const clearFallbackAll = async () => {
+    const slots = Object.keys(runtime.fallbackDomains).map(Number)
+    for (const slot of slots) runtime.fallbackDomains[slot] = []
+    for (const entry of Object.values(state.domains)) {
+      if (entry && entry.fallbackTag) entry.fallbackTag = ''
+    }
+    if (slots.length) await writeFallbackFiles(slots, true)
+  }
+
+  /**
+   * 从规则目标出发 BFS，找第一个 urltest 子组。
+   * 目标本身就是 urltest 时不返回（原路由已经走 urltest，无需先行）。
+   */
+  const resolveFallbackUrltest = (scope, proxies) => {
+    const target = scope?.outbound
+    if (!target || !proxies) return ''
+    const root = proxies[target]
+    if (!root || !Array.isArray(root.all)) return ''
+    if (String(root.type || '').toLowerCase() === 'urltest') return ''
+    const queue = root.all.slice()
+    const seen = new Set()
+    while (queue.length) {
+      const tag = queue.shift()
+      if (!tag || seen.has(tag)) continue
+      seen.add(tag)
+      const proxy = proxies[tag]
+      if (!proxy || !Array.isArray(proxy.all)) continue
+      if (
+        String(proxy.type || '').toLowerCase() === 'urltest' &&
+        runtime.fallbackSlots[tag] !== undefined
+      ) {
+        return tag
+      }
+      queue.push(...proxy.all)
+    }
+    return ''
+  }
+
+  /** 从 state 恢复的旧 scope 无法确认链路时保守跳过，避免绕过手动固定 */
+  const fallbackScopePinned = (entry, proxies) => {
+    const scope = entry?.scope || {}
+    const chains = Array.isArray(scope.chains) ? scope.chains : []
+    const targetIndex = chains.lastIndexOf(scope.outbound)
+    if (targetIndex < 1) return true
+    const group = proxies?.[scope.outbound]
+    if (!group || !Array.isArray(group.all)) return true
+    return chainGroupPinned(chains, proxies, readConfig().policy, targetIndex).pinned
+  }
+
+  /** 没有有效映射时，把域名放进对应 urltest 先行规则集 */
+  const ensureFallbackFor = (domain, scope) => {
+    const settings = readConfig()
+    if (!settings.urltestFallback || state.paused || !runtime.injected || !runtime.fallbackInjected) {
+      return ''
+    }
+    const entry = state.domains[domain]
+    if (entry) {
+      if (entry.scopeInvalid) return ''
+      if (entry.chosen && (entry.status === 'active' || entry.status === 'provisional')) {
+        clearFallbackFor(domain)
+        return ''
+      }
+      if (entry.status === 'unavailable' || entry.status === 'active' || entry.status === 'provisional') {
+        clearFallbackFor(domain)
+        return ''
+      }
+    }
+    if (!scope?.outbound) {
+      clearFallbackFor(domain)
+      return ''
+    }
+    const proxies = getProxies()
+    // 启动初期代理列表未就绪：无法可靠解析 urltest，先保留现状，等下次连接再处理
+    if (!proxies || !Object.keys(proxies).length) return ''
+    if (entry && ['pending', 'stale', 'failed'].includes(entry.status) && fallbackScopePinned(entry, proxies)) {
+      clearFallbackFor(domain)
+      return ''
+    }
+    const tag = resolveFallbackUrltest(scope, proxies)
+    if (!tag) {
+      clearFallbackFor(domain)
+      return ''
+    }
+    const slot = runtime.fallbackSlots[tag]
+    if (slot === undefined) return ''
+    // 已在目标先行列表中则直接返回，避免每条连接都移除/重加并重复写文件
+    if (Array.isArray(runtime.fallbackDomains[slot]) && runtime.fallbackDomains[slot].includes(domain)) {
+      if (entry && entry.fallbackTag !== tag) entry.fallbackTag = tag
+      return tag
+    }
+    // 先移除其他先行列表，保证一个域名只命中一条 fb 规则
+    clearFallbackFor(domain)
+    if (!Array.isArray(runtime.fallbackDomains[slot])) runtime.fallbackDomains[slot] = []
+    runtime.fallbackDomains[slot].push(domain)
+    if (entry) entry.fallbackTag = tag
+    scheduleFallbackWrite([slot])
+    log('debug', `${domain} 先行路由 → ${tag}`)
+    return tag
+  }
+
+  /**
+   * 从 state 重建先行列表。groups 可以是配置组映射（启动前）或 Clash API proxies（运行时）；
+   * proxies 用于判断手动固定。无法确认链路/目标组的条目保守跳过。
+   */
+  const rebuildFallbackMappings = ({ groups, proxies } = {}) => {
+    const slots = Object.keys(runtime.fallbackDomains).map(Number)
+    // 功能关闭/暂停：允许清空列表，调用方负责把空内容写回文件
+    if (state.paused || !readConfig().urltestFallback || !runtime.fallbackInjected) {
+      for (const slot of slots) runtime.fallbackDomains[slot] = []
+      for (const entry of Object.values(state.domains)) {
+        if (entry && entry.fallbackTag) entry.fallbackTag = ''
+      }
+      return 0
+    }
+    // proxies 未就绪时无法可靠判断固定/目标组：先保留现状，避免清空后与磁盘文件不一致
+    const groupMap = groups || getProxies()
+    const proxyMap = proxies || getProxies()
+    if (!proxyMap || !Object.keys(proxyMap).length) return 0
+    // 新域名在 computeJob 创建 entry 前只存在于先行列表：重建时保留，避免丢失排队的先行路由
+    const preserved = []
+    for (const [key, list] of Object.entries(runtime.fallbackDomains)) {
+      if (!Array.isArray(list)) continue
+      for (const domain of list) {
+        if (!state.domains[domain]) preserved.push({ slot: Number(key), domain })
+      }
+    }
+    for (const slot of slots) runtime.fallbackDomains[slot] = []
+    for (const entry of Object.values(state.domains)) {
+      if (entry && entry.fallbackTag) entry.fallbackTag = ''
+    }
+    let added = 0
+    for (const [domain, entry] of Object.entries(state.domains)) {
+      if (!entry || !entry.scope?.outbound || entry.scopeInvalid) continue
+      if (entry.chosen && (entry.status === 'active' || entry.status === 'provisional')) continue
+      if (!['pending', 'stale', 'failed'].includes(entry.status)) continue
+      if (fallbackScopePinned(entry, proxyMap)) continue
+      const tag = resolveFallbackUrltest(entry.scope, groupMap)
+      if (!tag) continue
+      const slot = runtime.fallbackSlots[tag]
+      if (slot === undefined) continue
+      runtime.fallbackDomains[slot].push(domain)
+      entry.fallbackTag = tag
+      added++
+    }
+    for (const item of preserved) {
+      const list = runtime.fallbackDomains[item.slot]
+      if (!Array.isArray(list) || list.includes(item.domain)) continue
+      list.push(item.domain)
+      added++
+    }
+    return added
+  }
+
   const applyMapping = (domain, node) => {
     const slot = runtime.slots[node]
     if (slot === undefined) return false
+    clearFallbackFor(domain)
     const touched = new Set()
     for (const key of Object.keys(runtime.slotDomains)) {
       const list = runtime.slotDomains[key]
@@ -926,14 +1237,28 @@ export default (Plugin) => {
     const slots = Object.keys(runtime.slotNodes).map(Number)
     for (const slot of slots) runtime.slotDomains[slot] = []
     if (!state.paused) {
+      const now = Date.now()
+      const provisionalTtl = readConfig().provisionalTtlMs
       for (const [domain, entry] of Object.entries(state.domains)) {
-        if (!entry || entry.status !== 'active' || !entry.chosen) continue
+        if (!entry || !entry.chosen) continue
+        if (entry.scopeInvalid) continue
+        if (entry.status !== 'active' && entry.status !== 'provisional' && entry.status !== 'pending') continue
+        // 停止后重新启动时，宽限已过的临时映射不再写回，等首次连接触发重算/先行
+        if (
+          entry.status === 'provisional' &&
+          (!(provisionalTtl > 0) || now > (Number(entry.provisionalUntil) || 0))
+        ) {
+          continue
+        }
         const slot = runtime.slots[entry.chosen]
         if (slot === undefined) continue
         runtime.slotDomains[slot].push(domain)
       }
     }
     if (slots.length) scheduleRuleSetWrite(slots)
+    rebuildFallbackMappings({})
+    const fbSlots = Object.keys(runtime.fallbackDomains).map(Number)
+    if (fbSlots.length && !state.paused && runtime.fallbackInjected) scheduleFallbackWrite(fbSlots)
   }
 
   const clearMappings = async (reason) => {
@@ -948,6 +1273,7 @@ export default (Plugin) => {
     if (slots.length) {
       await writeRuleSetFiles(slots, true)
     }
+    await clearFallbackAll()
     if (reason) log('info', `已清空域名映射：${reason}`)
   }
 
@@ -1879,6 +2205,8 @@ export default (Plugin) => {
     if (runtime.disposed) return
     if (runtime.inflight.has(job.domain)) return
     if (runtime.queue.some((item) => item.domain === job.domain)) return
+    // 入队即先行：pump 串行 + 质量测速串行，不能等 computeJob 真正开始才改路由
+    ensureFallbackFor(job.domain, job.scope)
     job.queuedAt = Date.now()
     runtime.queue.push(job)
     pump()
@@ -1904,6 +2232,24 @@ export default (Plugin) => {
           if (entry) {
             entry.refreshing = false
             entry.reason = `计算异常：${error?.message || error}`
+            // provisional/active 刷新失败时保留原映射；只有 pending（从未算出结果）才需要收尾
+            if (entry.status === 'pending') {
+              const candidates =
+                entry.scope?.outbound ? candidateTags(entry.scope.outbound, getProxies()) : entry.candidates
+              const usableCandidates = candidates && candidates.length ? candidates : null
+              if (!markProvisional(job.domain, entry, Date.now(), usableCandidates)) {
+                entry.status = 'stale'
+                entry.chosen = null
+                entry.verification = null
+                entry.provisionalUntil = 0
+                entry.expiresAt = 0
+                removeMapping(job.domain)
+                ensureFallbackFor(job.domain, entry.scope)
+              } else {
+                // pending 条目此前没有节点映射；转为临时映射后必须补写 rs-*
+                applyMapping(job.domain, entry.chosen)
+              }
+            }
           }
         } finally {
           runtime.inflight.delete(job.domain)
@@ -1927,6 +2273,7 @@ export default (Plugin) => {
     const removeCount = domains.length - config.maxDomains
     for (const domain of removable.slice(0, removeCount)) {
       removeMapping(domain)
+      clearFallbackFor(domain)
       delete state.domains[domain]
     }
     if (removeCount > 0) log('info', `缓存域名超过上限，已清理 ${removeCount} 个最久未使用的域名`)
@@ -1950,6 +2297,13 @@ export default (Plugin) => {
     const statusEpoch = runtime.statusEpoch
     const domain = job.domain
     const previous = state.domains[domain]
+    // 路由规则已变化：旧 scope 不可信，禁止任何任务用它重算并清回标记；
+    // 合法清除点只有 analyzeConnection 按当前连接重建 scope 之后。
+    if (previous?.scopeInvalid) {
+      previous.refreshing = false
+      logSkip(domain, 'rule-changed')
+      return
+    }
     if (previous && previous.status === 'pending' && previous.refreshing && !job.force) return
 
     const scope = job.scope || previous?.scope
@@ -1971,13 +2325,28 @@ export default (Plugin) => {
     }
 
     const proxies = getProxies()
+    // 内核刚启动时 /proxies 可能尚未就绪：不能把「查不到组」当成「组已不存在」而清空映射
+    if (!proxies || !Object.keys(proxies).length) {
+      if (previous) {
+        previous.refreshing = false
+        previous.reason = DAO_SKIP_TEXT['proxies-not-ready']
+        scheduleSave()
+      }
+      logSkip(domain, 'proxies-not-ready')
+      return
+    }
     const group = proxies[scope.outbound]
     if (!group || !Array.isArray(group.all)) {
       if (previous) {
         previous.status = 'stale'
         previous.refreshing = false
+        previous.chosen = null
+        previous.verification = null
+        previous.provisionalUntil = 0
+        previous.expiresAt = 0
         previous.reason = DAO_SKIP_TEXT['group-missing']
         removeMapping(domain)
+        clearFallbackFor(domain)
         scheduleSave()
       }
       logSkip(domain, 'group-missing', { outbound: scope.outbound })
@@ -1989,8 +2358,13 @@ export default (Plugin) => {
       if (previous) {
         previous.status = 'stale'
         previous.refreshing = false
+        previous.chosen = null
+        previous.verification = null
+        previous.provisionalUntil = 0
+        previous.expiresAt = 0
         previous.reason = DAO_SKIP_TEXT['no-candidates']
         removeMapping(domain)
+        clearFallbackFor(domain)
         scheduleSave()
       }
       logSkip(domain, 'no-candidates', { outbound: scope.outbound })
@@ -2012,7 +2386,8 @@ export default (Plugin) => {
     entry.lastSeenAt = now
     entry.refreshing = true
     entry.retryAt = 0
-    if (entry.status !== 'active') entry.status = 'pending'
+    // 重算期间保持 active/provisional，映射继续沿用；只有从未算出结果的条目才进入 pending。
+    if (entry.status !== 'active' && entry.status !== 'provisional') entry.status = 'pending'
     state.domains[domain] = entry
     // Vue reactive 读取会返回代理对象：后续必须使用代理本身做比较与写入，
     // 否则新建域名的结果会在“是否仍是当前条目”的比较中被误判为过期而丢弃。
@@ -2083,8 +2458,13 @@ export default (Plugin) => {
         entry.refreshing = false
         if (entry.status === 'pending') {
           entry.status = 'stale'
+          entry.chosen = null
+          entry.verification = null
+          entry.provisionalUntil = 0
           entry.expiresAt = 0
           entry.reason = '计算已取消，等待重新计算'
+          removeMapping(domain)
+          ensureFallbackFor(domain, entry.scope)
         }
       }
       return
@@ -2123,6 +2503,7 @@ export default (Plugin) => {
       entry.lastChosen = previous?.chosen || entry.chosen || entry.lastChosen || null
       entry.chosen = null
       entry.verification = null
+      entry.provisionalUntil = 0
       entry.status = 'unavailable'
       entry.expiresAt = 0
       scheduleRetry(entry)
@@ -2130,6 +2511,7 @@ export default (Plugin) => {
       entry.unavailableReason = result.emptyReason || 'insufficient-evidence'
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason] || '无可行节点'
       removeMapping(domain)
+      clearFallbackFor(domain)
       evictDomains()
       log(
         'warn',
@@ -2140,13 +2522,15 @@ export default (Plugin) => {
     }
 
     if (runtime.slots[result.best.node] === undefined) {
-      if (entry.chosen) entry.lastChosen = entry.lastChosen || entry.chosen
+      if (entry.chosen) entry.lastChosen = entry.chosen
       entry.status = 'stale'
       entry.chosen = null
       entry.verification = null
+      entry.provisionalUntil = 0
       entry.expiresAt = 0
       entry.reason = '选中的节点已不在当前配置中'
       removeMapping(domain)
+      clearFallbackFor(domain)
       log('warn', `计算完成但节点 ${result.best.node} 已不存在，丢弃 ${domain} 的结果`)
       scheduleSave()
       return
@@ -2157,12 +2541,14 @@ export default (Plugin) => {
       entry.lastChosen = previous?.chosen || entry.chosen || entry.lastChosen || null
       entry.chosen = null
       entry.verification = null
+      entry.provisionalUntil = 0
       entry.status = 'unavailable'
       entry.expiresAt = 0
       scheduleRetry(entry)
       entry.unavailableReason = 'insufficient-evidence'
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason]
       removeMapping(domain)
+      clearFallbackFor(domain)
       scheduleSave()
       return
     }
@@ -2170,6 +2556,9 @@ export default (Plugin) => {
     entry.chosen = result.best.node
     entry.lastChosen = previous?.chosen || entry.lastChosen || null
     entry.verification = verification
+    entry.provisionalUntil = 0
+    entry.provisionalAt = 0
+    entry.fallbackTag = ''
     entry.score =
       settings.metric === 'Latency' || result.latencyFallback
         ? null
@@ -2223,7 +2612,9 @@ export default (Plugin) => {
     return { pinned: false }
   }
 
-  const isOwnRule = (rule) => /rule_set=dao\d*-rs-\d+/.test(String(rule || ''))
+  const isNodeRule = (rule) => /rule_set=dao\d*-rs-\d+/.test(String(rule || ''))
+  const isFallbackRule = (rule) => /rule_set=dao\d*-rs-fb-\d+/.test(String(rule || ''))
+  const isOwnRule = (rule) => isNodeRule(rule) || isFallbackRule(rule)
 
   const analyzeConnection = (conn) => {
     const proxies = getProxies()
@@ -2296,18 +2687,90 @@ export default (Plugin) => {
     return type === runtime.testInboundTag || type.endsWith('/' + runtime.testInboundTag)
   }
 
-  /** 校验缓存条目的规则闭包是否仍然有效；返回 false 时条目已被置为 stale */
+  /**
+   * 可用性证据过期但仍在 ProvisionalTTL 宽限内时，把条目转为临时映射并保留 chosen。
+   * 重复调用幂等：provisionalUntil 由「证据过期时间 + TTL」计算，不会不断延长。
+   */
+  const markProvisional = (domain, entry, now = Date.now(), candidates = null) => {
+    if (!entry || typeof entry !== 'object') return false
+    const ttl = readConfig().provisionalTtlMs
+    if (!(ttl > 0)) return false
+    const node = entry.chosen || entry.lastChosen
+    if (!node || runtime.slots[node] === undefined) return false
+    // 必须看 chosen 的最新证据：若已被更新为 blocked/unknown，不能临时沿用。
+    const evidence = entry.nodeAvailability?.[node]
+    if (!evidence || evidence.class !== 'ok') return false
+    const expiresAt = Number(evidence.expiresAt) || 0
+    if (!expiresAt) return false
+    const until = expiresAt + ttl
+    if (now > until) return false
+    if (Array.isArray(candidates)) {
+      if (!candidates.includes(node)) return false
+    } else if (Array.isArray(entry.candidates) && entry.candidates.length && !entry.candidates.includes(node)) {
+      return false
+    }
+    entry.chosen = node
+    entry.status = 'provisional'
+    entry.verification = evidence
+    entry.expiresAt = expiresAt
+    entry.provisionalAt = Number(entry.provisionalAt) || now
+    entry.provisionalUntil = until
+    entry.retryAt = 0
+    entry.unavailableReason = ''
+    entry.reason = DAO_PROVISIONAL_REASON
+    // 临时映射恢复后节点规则优先，先行条目必须移除，避免映射撤销后突然接管
+    clearFallbackFor(domain)
+    return true
+  }
+
+  /** 临时映射是否仍可用：TTL 未关闭、未超宽限、节点仍在当前闭包且指纹一致 */
+  const provisionalStillValid = (domain, entry, now = Date.now()) => {
+    if (!entry || entry.status !== 'provisional' || !entry.chosen) return false
+    if (!(readConfig().provisionalTtlMs > 0)) return false
+    if (now > (Number(entry.provisionalUntil) || 0)) return false
+    // 尚未注入/内核未运行：runtime.slots 为空，无法判断节点是否仍存在，先保留临时映射；
+    // 真正的结构校验由下次注入时的 validateCachedEntries 完成，避免 sweep 误批量清除。
+    if (!runtime.injected || !Object.keys(runtime.slots).length) return true
+    if (runtime.slots[entry.chosen] === undefined) return false
+    const evidence = entry.nodeAvailability?.[entry.chosen]
+    if (!evidence || evidence.class !== 'ok') return false
+    const scope = entry.scope
+    if (!scope?.outbound) return false
+    const proxies = getProxies()
+    // 内核刚启动时 proxies 可能尚未就绪：无法校验时先保留临时映射，避免误撤销
+    if (!proxies || !Object.keys(proxies).length) return true
+    const group = proxies[scope.outbound]
+    if (!group || !Array.isArray(group.all)) return false
+    const candidates = candidateTags(scope.outbound, proxies)
+    if (!candidates.length || !candidates.includes(entry.chosen)) return false
+    const fingerprint = scopeFingerprint(scope, candidates)
+    if (entry.fingerprint && entry.fingerprint !== fingerprint) return false
+    entry.candidates = candidates
+    entry.fingerprint = fingerprint
+    entry.verification = evidence
+    entry.expiresAt = Number(evidence.expiresAt) || entry.expiresAt
+    return true
+  }
+
+  /** 校验缓存条目的规则闭包是否仍然有效；返回 false 时条目已被置为 stale 或转临时映射 */
   const entryStillValid = (domain, entry, now) => {
     if (!entry || entry.status !== 'active' || !entry.chosen) return false
     // 以 chosen 的最新证据为准：后续扩展上报的真实资源结果会更新 nodeAvailability
     const chosenEvidence = entry.nodeAvailability?.[entry.chosen]
     if (!chosenEvidence || chosenEvidence.class !== 'ok' || Number(chosenEvidence.expiresAt) <= now) {
+      // 证据过期不立刻撤销：宽限期内保留为临时映射，由调用方触发后台重算。
+      // proxies 未就绪时 candidateTags 可能为空，此时不要把「无法校验」当成「不在闭包」。
+      const candidates = entry.scope?.outbound ? candidateTags(entry.scope.outbound, getProxies()) : null
+      const usableCandidates = candidates && candidates.length ? candidates : null
+      if (chosenEvidence?.class === 'ok' && markProvisional(domain, entry, now, usableCandidates)) return false
       invalidateEntry(domain, entry, '选中节点没有新鲜的可用性证据')
       return false
     }
     entry.verification = chosenEvidence
     if (now - (entry.validatedAt || 0) < 30000) return true
     const proxies = getProxies()
+    // 内核刚启动时 proxies 可能尚未就绪：先沿用映射，等下次连接再校验
+    if (!proxies || !Object.keys(proxies).length) return true
     const scope = entry.scope
     if (!scope?.outbound) return false
     const group = proxies[scope.outbound]
@@ -2378,13 +2841,42 @@ export default (Plugin) => {
           if (now - (entry.lastSeenAt || 0) > 30000) entry.lastSeenAt = now
         }
 
+        // 临时映射：宽限期内继续沿用上次节点，同时触发一次后台重算
+        if (entry && entry.status === 'provisional' && entry.chosen) {
+          if (!provisionalStillValid(host, entry, now)) {
+            invalidateEntry(host, entry, '临时映射已过期或已失效，等待重新计算')
+            ensureFallbackFor(host, entry.scope)
+            if (entry.refreshing || runtime.inflight.has(host)) continue
+            entry.refreshing = true
+            enqueue({ domain: host, scope: entry.scope, force: false, reason: 'provisional-expired' })
+            continue
+          }
+          if (isNodeRule(conn.rule)) {
+            entry.appliedAt = entry.appliedAt || now
+            entry.observedNode = conn.chains?.[0] || entry.observedNode
+          }
+          if (entry.refreshing && !hasRefreshJob(host)) entry.refreshing = false
+          if (entry.refreshing || runtime.inflight.has(host)) continue
+          entry.refreshing = true
+          enqueue({ domain: host, scope: entry.scope, force: false, reason: 'provisional' })
+          continue
+        }
+
         if (entry && entry.status === 'active' && entry.chosen) {
           const fresh = now < entry.expiresAt
           if (fresh && entry.metric === config.metric && entryStillValid(host, entry, now)) {
-            if (isOwnRule(conn.rule)) {
+            if (isNodeRule(conn.rule)) {
               entry.appliedAt = entry.appliedAt || now
               entry.observedNode = conn.chains?.[0] || entry.observedNode
             }
+            continue
+          }
+          // entryStillValid 可能已把过期证据转成临时映射：此时保留映射，继续走下面的刷新逻辑。
+          if (entry.status === 'provisional') {
+            if (entry.refreshing && !hasRefreshJob(host)) entry.refreshing = false
+            if (entry.refreshing || runtime.inflight.has(host)) continue
+            entry.refreshing = true
+            enqueue({ domain: host, scope: entry.scope, force: false, reason: 'provisional' })
             continue
           }
           // 队列被清空（停止/切指标/内核停止）后可能会遗留 refreshing，这里自愈
@@ -2400,8 +2892,19 @@ export default (Plugin) => {
           continue
         }
 
-        if (entry && entry.status === 'pending') continue
-        if (entry && (entry.status === 'failed' || entry.status === 'unavailable')) {
+        if (entry && !entry.scopeInvalid && entry.status === 'pending') {
+          ensureFallbackFor(host, entry.scope)
+          // 队列被清空（切指标/停止）后可能留下没有任务的 pending：下一次连接时自愈
+          if (hasRefreshJob(host)) continue
+          if (!entry.scope?.outbound) continue
+          // 不预置 refreshing：computeJob 顶部的 pending+refreshing 守卫会直接返回
+          enqueue({ domain: host, scope: entry.scope, force: false, reason: 'pending-resume' })
+          continue
+        }
+        if (entry && !entry.scopeInvalid && (entry.status === 'failed' || entry.status === 'unavailable')) {
+          // failed 仍没有可信结果，先走先行出站；unavailable 已算出无可行节点，按契约回退原链路。
+          if (entry.status === 'failed') ensureFallbackFor(host, entry.scope)
+          else clearFallbackFor(host)
           if (now < (entry.retryAt || 0)) continue
           if (entry.refreshing || runtime.inflight.has(host)) continue
           if (runtime.queue.some((item) => item.domain === host)) continue
@@ -2415,8 +2918,19 @@ export default (Plugin) => {
           continue
         }
 
-        // 连接命中的是插件自己的规则：用缓存中的原链路重算
-        if (entry && isOwnRule(conn.rule) && entry.scope?.outbound) {
+        // 先行规则命中但没有可信原链路：不能把 urltest 组当成新的规则目标去分析。
+        // 同时把域名移出先行列表，让下一次连接回到原路由重新分析，避免永久卡在先行规则里。
+        if (
+          isFallbackRule(conn.rule) &&
+          (!entry || entry.scopeInvalid || !entry.scope?.outbound)
+        ) {
+          clearFallbackFor(host)
+          logSkip(host, 'fallback-rule', { rule: conn.rule })
+          continue
+        }
+
+        // 连接命中的是插件自己的规则：用缓存中的原链路重算；旧 scope 已失效时必须重新分析
+        if (entry && !entry.scopeInvalid && isOwnRule(conn.rule) && entry.scope?.outbound) {
           entry.refreshing = true
           enqueue({ domain: host, scope: entry.scope, force: false, reason: 'own-rule' })
           continue
@@ -2432,6 +2946,8 @@ export default (Plugin) => {
           })
           continue
         }
+        // 新链路来自当前规则，之前的 scope 失效标记可以清除
+        if (state.domains[host]) state.domains[host].scopeInvalid = false
         enqueue({
           domain: host,
           scope: analysis.scope,
@@ -2485,15 +3001,41 @@ export default (Plugin) => {
 
     let queued = 0
     const refreshList = []
+    const proxies = getProxies()
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry) continue
       if (entry.refreshing && !hasRefreshJob(domain)) entry.refreshing = false
       if (entry.status === 'pending') {
         if (now - (entry.updatedAt || 0) > 10 * 60 * 1000) {
-          entry.status = 'stale'
+          const candidates =
+            entry.scope?.outbound ? candidateTags(entry.scope.outbound, proxies) : entry.candidates
+          const usableCandidates = candidates && candidates.length ? candidates : null
           entry.refreshing = false
-          entry.reason = '计算超时，等待重新计算'
+          if (!markProvisional(domain, entry, now, usableCandidates)) {
+            entry.status = 'stale'
+            entry.chosen = null
+            entry.verification = null
+            entry.provisionalUntil = 0
+            entry.expiresAt = 0
+            entry.reason = '计算超时，等待重新计算'
+            removeMapping(domain)
+            ensureFallbackFor(domain, entry.scope)
+          } else {
+            // pending 条目此前没有节点映射；转为临时映射后必须补写 rs-*
+            applyMapping(domain, entry.chosen)
+          }
         }
+        continue
+      }
+      if (entry.status === 'provisional' && entry.chosen) {
+        if (!provisionalStillValid(domain, entry, now)) {
+          invalidateEntry(domain, entry, '临时映射已过期或已失效，等待重新计算')
+          ensureFallbackFor(domain, entry.scope)
+          continue
+        }
+        if (entry.refreshing || runtime.inflight.has(domain)) continue
+        if (runtime.queue.some((item) => item.domain === domain)) continue
+        refreshList.push({ domain, entry, force: false, reason: 'provisional' })
         continue
       }
       if (entry.status === 'active' && entry.chosen) {
@@ -2507,22 +3049,30 @@ export default (Plugin) => {
         if (entry.refreshing || runtime.inflight.has(domain)) continue
         if (runtime.queue.some((item) => item.domain === domain)) continue
         if (verificationExpired) {
-          entry.status = 'stale'
-          entry.chosen = null
-          entry.verification = null
-          entry.expiresAt = 0
-          entry.reason = '可用性证据已过期，等待重新计算'
-          removeMapping(domain)
+          const candidates = entry.scope?.outbound ? candidateTags(entry.scope.outbound, proxies) : null
+          const usableCandidates = candidates && candidates.length ? candidates : null
+          if (!markProvisional(domain, entry, now, usableCandidates)) {
+            entry.status = 'stale'
+            entry.chosen = null
+            entry.verification = null
+            entry.provisionalUntil = 0
+            entry.expiresAt = 0
+            entry.reason = '可用性证据已过期，等待重新计算'
+            removeMapping(domain)
+            ensureFallbackFor(domain, entry.scope)
+          }
         }
         refreshList.push({ domain, entry, force: false, reason: 'sweep' })
         continue
       }
       if (entry.status === 'failed' && (entry.retryAt || 0) <= now && entry.scope?.outbound) {
+        if (entry.scopeInvalid) continue
         if (entry.refreshing || runtime.inflight.has(domain)) continue
         refreshList.push({ domain, entry, force: true, reason: 'retry' })
         continue
       }
       if (entry.status === 'unavailable' && (entry.retryAt || 0) <= now && entry.scope?.outbound) {
+        if (entry.scopeInvalid) continue
         if (entry.refreshing || runtime.inflight.has(domain)) continue
         refreshList.push({ domain, entry, force: true, reason: 'retry-unavailable' })
       }
@@ -2537,7 +3087,6 @@ export default (Plugin) => {
     if (queued) log('debug', `周期检查：已加入重算队列 ${queued} 个域名`)
 
     // 节点健康/熔断记录只保留当前配置内节点
-    const proxies = getProxies()
     for (const tag of Object.keys(state.nodeHealth)) {
       if (!proxies[tag] && now - Number(state.nodeHealth[tag]?.at || 0) > 24 * 60 * 60 * 1000) {
         delete state.nodeHealth[tag]
@@ -2650,14 +3199,16 @@ export default (Plugin) => {
   }
 
   const invalidateEntry = (domain, entry, reason) => {
-    if (entry.chosen) entry.lastChosen = entry.lastChosen || entry.chosen
+    if (entry.chosen) entry.lastChosen = entry.chosen
     entry.status = 'stale'
     entry.chosen = null
     entry.verification = null
+    entry.provisionalUntil = 0
     entry.expiresAt = 0
     entry.refreshing = false
     entry.reason = reason
     removeMapping(domain)
+    clearFallbackFor(domain)
   }
 
   /** 该域名是否仍有在途或排队中的计算任务 */
@@ -2671,27 +3222,39 @@ export default (Plugin) => {
     }
   }
 
-  /** 注入前校验缓存条目：节点存在、规则目标存在、闭包含选中节点、指纹一致 */
+  /**
+   * 注入前校验缓存条目：节点存在、规则目标存在、闭包含选中节点、指纹一致。
+   * 证据过期但仍在 ProvisionalTTL 宽限内时转为临时映射并保留 chosen；
+   * 允许清单内的 stale 条目可按 lastChosen 复活为临时映射。
+   */
   const validateCachedEntries = (config) => {
     const dropped = []
+    let provisional = 0
+    const now = Date.now()
+    const settings = readConfig()
+    const metric = settings.metric
     const leaves = new Set(collectConfigLeaves(config))
     const groups = buildConfigGroupMap(config)
-    const metric = readConfig().metric
     for (const [domain, entry] of Object.entries(state.domains)) {
-      if (!entry || entry.status !== 'active' || !entry.chosen) continue
-      const chosenEvidence = entry.nodeAvailability?.[entry.chosen]
-      if (!chosenEvidence || chosenEvidence.class !== 'ok' || Number(chosenEvidence.expiresAt) <= Date.now()) {
-        invalidateEntry(domain, entry, '选中节点没有新鲜的可用性证据')
+      if (!entry) continue
+      const eligible =
+        entry.status === 'active' ||
+        entry.status === 'provisional' ||
+        (entry.status === 'stale' &&
+          DAO_PROVISIONAL_RESURRECT_REASONS.has(String(entry.reason || '')))
+      const node = entry.chosen || entry.lastChosen
+      if (!eligible || !node) continue
+      if (entry.scopeInvalid) {
+        invalidateEntry(domain, entry, '路由规则已变化，等待重新访问')
         dropped.push(domain)
         continue
       }
-      entry.verification = chosenEvidence
       if (entry.metric !== metric) {
         invalidateEntry(domain, entry, '最优类型已变化，等待重新计算')
         dropped.push(domain)
         continue
       }
-      if (!leaves.has(entry.chosen)) {
+      if (!leaves.has(node)) {
         invalidateEntry(domain, entry, '节点已不存在')
         dropped.push(domain)
         continue
@@ -2711,7 +3274,7 @@ export default (Plugin) => {
       const candidates = resolveClosure(scope.outbound, groups).filter(
         (tag) => leaves.has(tag) && !isExcludedNode(tag),
       )
-      if (!candidates.includes(entry.chosen)) {
+      if (!candidates.includes(node)) {
         invalidateEntry(domain, entry, '选中节点不在规则目标的候选闭包中')
         dropped.push(domain)
         continue
@@ -2726,8 +3289,28 @@ export default (Plugin) => {
       entry.fingerprint = fingerprint
       scope.candidateGroup = scope.outbound
       entry.scope = scope
+      entry.chosen = node
+
+      const evidence = entry.nodeAvailability?.[node]
+      const fresh = !!evidence && evidence.class === 'ok' && Number(evidence.expiresAt) > now
+      if (fresh) {
+        entry.verification = evidence
+        if (entry.status !== 'active') {
+          entry.status = 'active'
+          entry.expiresAt = Math.min(now + settings.ttlMs, Number(evidence.expiresAt))
+          entry.provisionalUntil = 0
+          entry.provisionalAt = 0
+          entry.reason = '可用性证据仍然有效，已恢复映射'
+        }
+        entry.retryAt = 0
+      } else if (markProvisional(domain, entry, now, candidates)) {
+        provisional++
+      } else {
+        invalidateEntry(domain, entry, '选中节点没有新鲜的可用性证据')
+        dropped.push(domain)
+      }
     }
-    return dropped
+    return { dropped, provisional }
   }
 
   /**
@@ -2805,10 +3388,35 @@ export default (Plugin) => {
       runtime.slotNodes = {}
       runtime.slotDomains = {}
       runtime.lastWritten = {}
+      runtime.fallbackSlots = {}
+      runtime.fallbackNodes = {}
+      runtime.fallbackDomains = {}
+      runtime.lastFallbackWritten = {}
+      runtime.fallbackWriteDirty.clear()
+      if (runtime.fallbackWriteTimer) clearTimeout(runtime.fallbackWriteTimer)
+      runtime.fallbackWriteTimer = 0
+      runtime.fallbackInjected = false
       leaves.forEach((tag, index) => {
         runtime.slots[tag] = index
         runtime.slotNodes[index] = tag
         runtime.slotDomains[index] = []
+      })
+
+      // 先行出站候选：配置里存在可用叶子的 urltest 组，每个组一个待定规则集
+      const groups = buildConfigGroupMap(config)
+      const leafSet = new Set(leaves)
+      const fallbackOutbounds = settings.urltestFallback
+        ? (config.outbounds || []).filter((outbound) => {
+            if (!outbound || !outbound.tag) return false
+            if (String(outbound.type || '').toLowerCase() !== 'urltest') return false
+            if (isExcludedNode(String(outbound.tag))) return false
+            return resolveClosure(String(outbound.tag), groups).some((tag) => leafSet.has(tag))
+          })
+        : []
+      fallbackOutbounds.forEach((outbound, index) => {
+        runtime.fallbackSlots[outbound.tag] = index
+        runtime.fallbackNodes[index] = outbound.tag
+        runtime.fallbackDomains[index] = []
       })
 
       // 路由规则任何变化都可能让“域名 → 目标组”失效：只比较候选闭包指纹
@@ -2817,21 +3425,29 @@ export default (Plugin) => {
       if (state.routeHash && state.routeHash !== routeHash) {
         let changed = 0
         for (const [domain, entry] of Object.entries(state.domains)) {
-          if (!entry || entry.status !== 'active' || !entry.chosen) continue
-          invalidateEntry(domain, entry, DAO_SKIP_TEXT['rule-changed'])
-          changed++
+          if (!entry) continue
+          // 规则变化后旧 scope 不再可信：禁止复活与先行，等下一次访问按新规则分析
+          entry.scopeInvalid = true
+          if ((entry.status === 'active' || entry.status === 'provisional') && entry.chosen) {
+            invalidateEntry(domain, entry, DAO_SKIP_TEXT['rule-changed'])
+            changed++
+          }
         }
         if (changed) log('warn', `路由规则已变化，已失效 ${changed} 个域名缓存，等待重新访问`)
       }
       state.routeHash = routeHash
 
-      const dropped = validateCachedEntries(config)
+      const { dropped, provisional } = validateCachedEntries(config)
       if (dropped.length) {
         log('warn', `配置变化，已失效 ${dropped.length} 个域名缓存`, dropped.slice(0, 20))
       }
+      if (provisional) {
+        log('info', `${provisional} 个域名转为临时映射（沿用上次选中节点，宽限期内后台刷新）`)
+      }
 
       for (const [domain, entry] of Object.entries(state.domains)) {
-        if (!entry || entry.status !== 'active' || !entry.chosen) continue
+        if (!entry || !entry.chosen) continue
+        if (entry.status !== 'active' && entry.status !== 'provisional') continue
         const slot = runtime.slots[entry.chosen]
         if (slot === undefined) continue
         runtime.slotDomains[slot].push(domain)
@@ -2845,6 +3461,30 @@ export default (Plugin) => {
       }
       const okSlots = Object.keys(runtime.slotNodes).filter((slot) => fileOk[slot])
       if (!okSlots.length) throw new Error('没有可用的规则集文件')
+
+      // 先行规则集：先按 state 重建列表，再写文件；写失败的槽位不注入该条规则
+      runtime.fallbackInjected = Object.keys(runtime.fallbackNodes).length > 0
+      if (runtime.fallbackInjected) {
+        rebuildFallbackMappings({ groups, proxies: getProxies() })
+      }
+      const fallbackFileOk = {}
+      for (const slot of Object.keys(runtime.fallbackNodes)) {
+        fallbackFileOk[slot] = await writeFallbackFile(Number(slot), true)
+      }
+      const okFallbackSlots = Object.keys(runtime.fallbackNodes).filter((slot) => fallbackFileOk[slot])
+      for (const slot of Object.keys(runtime.fallbackNodes)) {
+        if (fallbackFileOk[slot]) continue
+        const tag = runtime.fallbackNodes[slot]
+        delete runtime.fallbackSlots[tag]
+        delete runtime.fallbackNodes[slot]
+        runtime.fallbackDomains[slot] = []
+      }
+      runtime.fallbackInjected = okFallbackSlots.length > 0
+      if (!runtime.fallbackInjected) {
+        for (const entry of Object.values(state.domains)) {
+          if (entry && entry.fallbackTag) entry.fallbackTag = ''
+        }
+      }
 
       // 单测速入口：一个 mixed 入站 + 每节点一个用户名，避免几十个端口和入站
       const usedPorts = collectUsedPorts(config)
@@ -2873,6 +3513,14 @@ export default (Plugin) => {
           path: await Plugins.AbsolutePath(slotFilePath(Number(slot))),
         })
       }
+      for (const slot of okFallbackSlots) {
+        config.route.rule_set.push({
+          tag: `${runtime.prefix}-rs-fb-${slot}`,
+          type: 'local',
+          format: 'source',
+          path: await Plugins.AbsolutePath(fallbackFilePath(Number(slot))),
+        })
+      }
 
       // 测速路由：auth_user 直接指向节点，必须位于所有业务规则之前
       const testRules = Object.keys(runtime.slotNodes).map((slot) => ({
@@ -2888,6 +3536,18 @@ export default (Plugin) => {
           clash_mode: 'rule',
           rule_set: [`${runtime.prefix}-rs-${slot}`],
           outbound: runtime.slotNodes[slot],
+        }
+        if (!settings.includeUDP) rule.network = 'tcp'
+        return rule
+      })
+
+      // 先行路由：尚未算出结果的域名先走规则目标闭包里的 urltest 子组；排在节点规则之后
+      const fallbackRules = okFallbackSlots.map((slot) => {
+        const rule = {
+          action: 'route',
+          clash_mode: 'rule',
+          rule_set: [`${runtime.prefix}-rs-fb-${slot}`],
+          outbound: runtime.fallbackNodes[slot],
         }
         if (!settings.includeUDP) rule.network = 'tcp'
         return rule
@@ -2910,6 +3570,7 @@ export default (Plugin) => {
         ...sniffRules,
         ...originalRules.slice(0, insertIndex),
         ...nodeRules,
+        ...fallbackRules,
         ...originalRules.slice(insertIndex),
       ]
 
@@ -2918,7 +3579,7 @@ export default (Plugin) => {
       runtime.lastInjectionError = ''
       log(
         'info',
-        `已注入：${leaves.length} 个节点，${okSlots.length} 个本地规则集，测速入口 127.0.0.1:${testPort}（${runtime.slotDomains ? Object.values(runtime.slotDomains).reduce((n, list) => n + list.length, 0) : 0} 个域名映射）`,
+        `已注入：${leaves.length} 个节点，${okSlots.length} 个本地规则集${okFallbackSlots.length ? ` + ${okFallbackSlots.length} 个先行规则集` : ''}，测速入口 127.0.0.1:${testPort}（${runtime.slotDomains ? Object.values(runtime.slotDomains).reduce((n, list) => n + list.length, 0) : 0} 个域名映射，${runtime.fallbackDomains ? Object.values(runtime.fallbackDomains).reduce((n, list) => n + list.length, 0) : 0} 个先行域名）`,
       )
       return config
     } catch (error) {
@@ -2949,6 +3610,14 @@ export default (Plugin) => {
     runtime.slotNodes = {}
     runtime.slotDomains = {}
     runtime.lastWritten = {}
+    runtime.fallbackSlots = {}
+    runtime.fallbackNodes = {}
+    runtime.fallbackDomains = {}
+    runtime.lastFallbackWritten = {}
+    runtime.fallbackWriteDirty.clear()
+    if (runtime.fallbackWriteTimer) clearTimeout(runtime.fallbackWriteTimer)
+    runtime.fallbackWriteTimer = 0
+    runtime.fallbackInjected = false
     runtime.testPort = 0
     runtime.testInboundTag = ''
     runtime.requireAuth = false
@@ -2984,9 +3653,22 @@ export default (Plugin) => {
       const prefix = String(nodeRules[0].rule_set[0]).replace(/-rs-\d+$/, '')
       if (!prefix) return false
 
+      const fallbackRules = rules.filter(
+        (rule) =>
+          rule &&
+          rule.clash_mode === 'rule' &&
+          Array.isArray(rule.rule_set) &&
+          rule.rule_set.length === 1 &&
+          /^dao\d*-rs-fb-\d+$/.test(String(rule.rule_set[0])) &&
+          rule.outbound,
+      )
+
       const slots = {}
       const slotNodes = {}
       const slotDomains = {}
+      const fallbackSlots = {}
+      const fallbackNodes = {}
+      const fallbackDomains = {}
       const ruleRe = new RegExp(`^${escapeRegExp(prefix)}-rs-(\\d+)$`)
       for (const rule of nodeRules) {
         const matched = String(rule.rule_set[0]).match(ruleRe)
@@ -2997,6 +3679,15 @@ export default (Plugin) => {
         slotDomains[slot] = []
       }
       if (!Object.keys(slotNodes).length) return false
+      const fallbackRe = new RegExp(`^${escapeRegExp(prefix)}-rs-fb-(\\d+)$`)
+      for (const rule of fallbackRules) {
+        const matched = String(rule.rule_set[0]).match(fallbackRe)
+        if (!matched) continue
+        const slot = Number(matched[1])
+        fallbackSlots[rule.outbound] = slot
+        fallbackNodes[slot] = rule.outbound
+        fallbackDomains[slot] = []
+      }
 
       const inbound = (config.inbounds || []).find(
         (item) => String(item?.tag || '') === `${prefix}-test-in`,
@@ -3011,6 +3702,12 @@ export default (Plugin) => {
       runtime.slotNodes = slotNodes
       runtime.slotDomains = slotDomains
       runtime.lastWritten = {}
+      runtime.fallbackSlots = fallbackSlots
+      runtime.fallbackNodes = fallbackNodes
+      runtime.fallbackDomains = fallbackDomains
+      runtime.lastFallbackWritten = {}
+      runtime.fallbackWriteDirty.clear()
+      runtime.fallbackInjected = Object.keys(fallbackNodes).length > 0
       runtime.testPort = testPort
       runtime.testInboundTag = `${prefix}-test-in`
       runtime.requireAuth = users.length > 0
@@ -3020,12 +3717,23 @@ export default (Plugin) => {
       runtime.injectedAt = Date.now()
       runtime.lastInjectionError = ''
 
+      const { dropped, provisional } = validateCachedEntries(config)
+      if (dropped.length) {
+        log('warn', `恢复注入状态时已失效 ${dropped.length} 个域名缓存`, dropped.slice(0, 20))
+      }
+      if (provisional) {
+        log('info', `${provisional} 个域名转为临时映射（沿用上次选中节点）`)
+      }
+
       await Plugins.MakeDir(RULESET_DIR).catch(() => {})
       rebuildMappings()
       await writeRuleSetFiles(Object.keys(slotNodes).map(Number), true)
+      if (runtime.fallbackInjected) {
+        await writeFallbackFiles(Object.keys(fallbackNodes).map(Number), true)
+      }
       log(
         'info',
-        `已从当前内核配置恢复注入状态：${Object.keys(slotNodes).length} 个节点槽位，测速入口 127.0.0.1:${testPort}`,
+        `已从当前内核配置恢复注入状态：${Object.keys(slotNodes).length} 个节点槽位，${fallbackRules.length} 个先行规则集，测速入口 127.0.0.1:${testPort}`,
       )
       return true
     } catch (error) {
@@ -3182,6 +3890,26 @@ export default (Plugin) => {
         value: DAO_INFO_NODE_DEFAULT.slice(),
         options: [],
       })
+      ensureItem({
+        id: 'ID_dbn_provisional',
+        title: '临时映射宽限（分钟）',
+        description:
+          '选中节点的可用性证据 15 分钟后过期。宽限期内仍沿用上次选中的节点（首次访问不再回退到原路由），后台重算完成后再切换或撤销；0 = 关闭。默认 1440（24 小时），从证据过期时刻起算。',
+        key: 'ProvisionalTTL',
+        component: 'Input',
+        value: '1440',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_urlfallback',
+        title: 'urltest 先行出站',
+        description:
+          '域名尚未算出结果时，先路由到原规则目标闭包里的第一个 urltest 子组（如「🎈 自动选择」）。只对已发现域名的后续连接生效；全新域名的第一条连接无法改道。修改后需重启内核。',
+        key: 'UrltestFallback',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
       const infoItem = next.configuration.find((item) => item && item.key === 'InfoNodePattern')
       if (infoItem) {
         infoItem.description =
@@ -3232,7 +3960,7 @@ export default (Plugin) => {
     const lines = []
     lines.push(`### 基本信息`)
     lines.push(`- 域名：\`${entry.domain}\``)
-    lines.push(`- 状态：${entry.status}${entry.refreshing ? '（刷新中）' : ''}`)
+    lines.push(`- 状态：${DAO_ENTRY_STATUS_TEXT[entry.status] || entry.status}${entry.refreshing ? '（刷新中）' : ''}`)
     lines.push(`- 最优类型：${DAO_METRIC_TEXT[entry.metric] || entry.metric}`)
     lines.push(`- 测试地址：\`${entry.testUrl || '-'}\``)
     lines.push(
@@ -3271,10 +3999,30 @@ export default (Plugin) => {
     const mapped = Object.values(runtime.slotDomains).some(
       (list) => Array.isArray(list) && list.includes(entry.domain),
     )
+    const fallbackMapped = Object.values(runtime.fallbackDomains).some(
+      (list) => Array.isArray(list) && list.includes(entry.domain),
+    )
     const expired = !!entry.expiresAt && Date.now() >= entry.expiresAt
     lines.push(
-      `- 映射状态：${mapped ? (expired ? '已写入（软 TTL 已过期，沿用旧节点）' : '已写入') : entry.chosen ? '未写入' : '未写入（无可行节点）'}`,
+      `- 映射状态：${
+        mapped
+          ? entry.status === 'provisional'
+            ? '已写入（临时沿用上次节点，后台刷新中）'
+            : expired
+              ? '已写入（软 TTL 已过期，沿用旧节点）'
+              : '已写入'
+          : fallbackMapped
+            ? `未写入（先行路由 → ${entry.fallbackTag || 'urltest 组'}）`
+            : entry.chosen
+              ? '未写入'
+              : '未写入（无可行节点）'
+      }`,
     )
+    if (entry.provisionalUntil) {
+      lines.push(`- 临时映射宽限至：${new Date(entry.provisionalUntil).toLocaleString()}`)
+    }
+    if (entry.fallbackTag) lines.push(`- 先行出站：${entry.fallbackTag}`)
+    if (entry.scopeInvalid) lines.push('- 链路信息：路由规则已变化，等待重新分析')
     lines.push(`- 最近命中映射：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '未观察到'}`)
     if (entry.observedNode) lines.push(`- 当前实际节点：${entry.observedNode}`)
     lines.push('')
@@ -3315,6 +4063,7 @@ export default (Plugin) => {
             <div><div style="opacity:.6">注入状态</div><b>{{ injected ? '已注入' : '未注入' }}</b></div>
             <div><div style="opacity:.6">最优类型</div><b>{{ metricText }}</b></div>
             <div><div style="opacity:.6">缓存 TTL</div><b>{{ ttlText }}</b></div>
+            <div><div style="opacity:.6">临时映射宽限</div><b>{{ provisionalText }}</b></div>
             <div><div style="opacity:.6">注入方式</div><b>{{ ruleSetText }}</b></div>
             <div><div style="opacity:.6">测速入口</div><b>{{ testText }}</b></div>
             <div><div style="opacity:.6">缓存域名</div><b>{{ domainCount }}</b></div>
@@ -3338,8 +4087,8 @@ export default (Plugin) => {
           </template>
           <Table :columns="columns" :data-source="rows" style="max-height:42vh;" />
           <div style="padding:8px 8px 0;font-size:12px;opacity:.65;line-height:1.7;">
-            <div>映射：✅ 可用性证据有效且已写入 · ⚠️ 软 TTL 已过期，旧映射暂时沿用并刷新 · ⏳ 尚未写入/未固定 · 暂停。</div>
-            <div>可用性证据过期会立即撤销映射并回退原链路；无可行节点时不按延迟兜底。</div>
+            <div>映射：✅ 可用性证据有效且已写入 · ⚠️ 临时沿用上次节点/软 TTL 已过期 · ↗️ 未算出结果，先行走 urltest 组 · ⏳ 尚未写入/未固定 · 暂停。</div>
+            <div>可用性证据过期后，宽限期（ProvisionalTTL）内继续沿用上次选中节点；超期或结构失效才撤销映射并回退原链路。无可行节点时不按延迟兜底。</div>
           </div>
           <div v-if="!rows.length" style="padding:24px;text-align:center;opacity:.5;">暂无缓存域名</div>
           <div v-if="totalRows > rows.length" style="padding:8px;text-align:center;opacity:.5;">仅显示最近 {{ rows.length }} / {{ totalRows }} 条，请用搜索缩小范围</div>
@@ -3386,6 +4135,7 @@ export default (Plugin) => {
           const map = {
             active: '缓存有效',
             refreshing: '刷新中',
+            provisional: '临时沿用上次节点',
             expired: '已过期（沿用）',
             stale: '已过期',
             pending: '计算中',
@@ -3407,7 +4157,7 @@ export default (Plugin) => {
               const color =
                 value === 'active'
                   ? 'green'
-                  : value === 'expired' || value === 'no_sample'
+                  : value === 'expired' || value === 'no_sample' || value === 'provisional'
                     ? 'orange'
                     : value === 'refreshing' || value === 'pending'
                       ? 'blue'
@@ -3461,6 +4211,10 @@ export default (Plugin) => {
           for (const list of Object.values(runtime.slotDomains)) {
             if (Array.isArray(list)) for (const domain of list) mappedDomains.add(domain)
           }
+          const fallbackMappedDomains = new Set()
+          for (const list of Object.values(runtime.fallbackDomains)) {
+            if (Array.isArray(list)) for (const domain of list) fallbackMappedDomains.add(domain)
+          }
           const list = Object.values(state.domains)
             .filter((entry) => entry && entry.domain && (!text || entry.domain.includes(text)))
             .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
@@ -3475,6 +4229,7 @@ export default (Plugin) => {
               (typeof feasibleItem === 'object' ? feasibleItem?.speedKbps : null) ?? chosenRow?.speedKbps
             const expired = !!entry.expiresAt && now >= entry.expiresAt
             const mapped = mappedDomains.has(entry.domain)
+            const fallbackMapped = fallbackMappedDomains.has(entry.domain)
             const status = entry.refreshing
               ? 'refreshing'
               : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
@@ -3498,7 +4253,15 @@ export default (Plugin) => {
               candidates: entry.candidates?.length || 0,
               rule: entry.scope?.rule || '-',
               expiresAt: entry.expiresAt,
-              applied: pausedNow ? '暂停' : mapped ? (expired ? '⚠️' : '✅') : '⏳',
+              applied: pausedNow
+                ? '暂停'
+                : mapped
+                  ? entry.status === 'provisional' || expired
+                    ? '⚠️'
+                    : '✅'
+                  : fallbackMapped
+                    ? '↗️'
+                    : '⏳',
             }
           })
         })
@@ -3531,8 +4294,8 @@ export default (Plugin) => {
               let active = 0
               for (const entry of entries) {
                 if (!entry || entry.scope?.outbound !== proxy.name) continue
-                if (entry.status === 'active' || entry.status === 'pending') cached++
-                if (entry.status === 'active') active++
+                if (entry.status === 'active' || entry.status === 'pending' || entry.status === 'provisional') cached++
+                if (entry.status === 'active' || entry.status === 'provisional') active++
               }
               return {
                 id: proxy.name,
@@ -3632,9 +4395,19 @@ export default (Plugin) => {
           coreRunning: computed(() => (tick.value, Plugins.useKernelApiStore().running)),
           metricText: computed(() => (tick.value, DAO_METRIC_TEXT[readConfig().metric])),
           ttlText: computed(() => (tick.value, Math.round(readConfig().ttlMs / 60000) + ' 分钟')),
-          ruleSetText: computed(
-            () => (tick.value, `${Object.keys(runtime.slotNodes).length} 个本地规则集`),
+          provisionalText: computed(
+            () =>
+              (tick.value,
+              readConfig().provisionalTtlMs
+                ? Math.round(readConfig().provisionalTtlMs / 60000) + ' 分钟'
+                : '关闭'),
           ),
+          ruleSetText: computed(() => {
+            tick.value
+            const nodeCount = Object.keys(runtime.slotNodes).length
+            const fbCount = Object.keys(runtime.fallbackNodes).length
+            return `${nodeCount} 个本地规则集${fbCount ? ` + ${fbCount} 个先行规则集` : ''}`
+          }),
           testText: computed(() => (tick.value, runtime.testPort ? '127.0.0.1:' + runtime.testPort : '-')),
           domainCount: computed(() => (tick.value, Object.keys(state.domains).length)),
           queueText: computed(() => (tick.value, runtime.queue.length + ' / ' + runtime.inflight.size)),
@@ -3785,10 +4558,26 @@ export default (Plugin) => {
     let count = 0
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry || entry.status === 'pending') continue
+      if (entry.scopeInvalid) {
+        entry.status = 'stale'
+        entry.chosen = null
+        entry.verification = null
+        entry.provisionalUntil = 0
+        entry.expiresAt = 0
+        entry.reason = '路由规则已变化，等待重新访问'
+        removeMapping(domain)
+        clearFallbackFor(domain)
+        continue
+      }
       if (!entry.scope?.outbound) {
         entry.status = 'stale'
+        entry.chosen = null
+        entry.verification = null
+        entry.provisionalUntil = 0
+        entry.expiresAt = 0
         entry.reason = '缺少原链路信息，等待重新访问'
         removeMapping(domain)
+        clearFallbackFor(domain)
         continue
       }
       entry.refreshing = true
@@ -3892,9 +4681,33 @@ export default (Plugin) => {
     let queued = 0
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry) continue
+      // 路由规则已变化：旧 scope/证据不可信，切指标时也不得复用或按旧 scope 重算
+      if (entry.scopeInvalid) {
+        entry.metric = metric
+        invalidateEntry(domain, entry, '路由规则已变化，等待重新访问')
+        continue
+      }
       if (entry.status === 'pending') {
         // 指标已变化，旧的 pending 结果不再有效，直接失效等待重新访问
         invalidateEntry(domain, entry, '最优类型已变化，等待重新计算')
+        ensureFallbackFor(domain, entry.scope)
+        continue
+      }
+      // 临时映射仍可用时保留映射，只切换指标并后台重算，避免切指标立即制造慢首访
+      if (
+        entry.status === 'provisional' &&
+        entry.chosen &&
+        provisionalStillValid(domain, entry, Date.now())
+      ) {
+        entry.metric = metric
+        entry.refreshing = true
+        entry.reason = '最优类型已变化，临时映射继续沿用并重算'
+        entry.appliedAt = null
+        entry.observedNode = null
+        if (entry.scope?.outbound) {
+          enqueue({ domain, scope: entry.scope, force: true, reason: 'metric' })
+          queued++
+        }
         continue
       }
       if (entry.metric === metric && entry.status === 'active' && entry.chosen && Date.now() < entry.expiresAt) {
@@ -3932,9 +4745,11 @@ export default (Plugin) => {
       entry.appliedAt = null
       entry.observedNode = null
       if (entry.scope?.outbound) {
+        ensureFallbackFor(domain, entry.scope)
         enqueue({ domain, scope: entry.scope, force: true, reason: 'metric' })
         queued++
       } else {
+        clearFallbackFor(domain)
         entry.status = 'stale'
         entry.refreshing = false
         entry.reason = '缺少原链路信息，等待重新访问'
@@ -4094,6 +4909,14 @@ export default (Plugin) => {
         runtime.injected = hasRuntimeMapping() && (await coreConfigHasInjection())
         if (runtime.injected) {
           runtime.injectedAt = Date.now()
+          // 此时 Clash API proxies 已就绪，可以安全地按手动固定语义重建一次先行路由，
+          // 让超出临时映射宽限的 stale 域名首连也尽量走 urltest。
+          if (runtime.fallbackInjected) {
+            const added = rebuildFallbackMappings({})
+            // 重建会先清空内存列表：即使只删不增（added=0）也必须回写，否则磁盘保留旧域名
+            await writeFallbackFiles(Object.keys(runtime.fallbackNodes).map(Number), true)
+            if (added) log('info', `已为 ${added} 个待定域名重建先行路由`)
+          }
           log('info', '内核已启动，分流规则已注入')
         } else {
           log('warn', '内核已启动，但插件运行时映射未初始化或配置中未找到注入项，请重启内核以使插件生效')
@@ -4163,6 +4986,19 @@ export default (Plugin) => {
       if (String(old?.InfoNodePattern) !== String(config?.InfoNodePattern)) {
         log('warn', '信息节点规则已修改，将在下次重新计算时生效')
       }
+      if (String(old?.UrltestFallback) !== String(config?.UrltestFallback)) {
+        if (config?.UrltestFallback === false || config?.UrltestFallback === 'false') {
+          // 运行中关闭：规则仍在内核里，但清空先行列表并写空文件即可立即失效
+          await clearFallbackAll()
+          log('info', '先行出站已关闭，已清空先行规则集')
+        } else {
+          log('warn', '先行出站已开启，需要重启内核后注入先行规则')
+          Plugins.message.warn('先行出站已开启，请重启内核后生效')
+        }
+      }
+      if (String(old?.ProvisionalTTL) !== String(config?.ProvisionalTTL)) {
+        log('info', '临时映射宽限已修改；已存在的临时映射仍按原 provisionalUntil 生效')
+      }
     } catch (error) {
       log('error', `应用插件配置失败：${error?.message || error}`)
     }
@@ -4194,6 +5030,9 @@ export default (Plugin) => {
     }
     if (runtime.writeTimer) clearTimeout(runtime.writeTimer)
     runtime.writeTimer = 0
+    if (runtime.fallbackWriteTimer) clearTimeout(runtime.fallbackWriteTimer)
+    runtime.fallbackWriteTimer = 0
+    // 先行列表是易失的：下次注入/恢复会从 state 重建并重写文件，这里只需清掉定时器
     // 「更新全部 / 重新加载」在 dispose 返回后才把带 updating=true 的快照写回缓存，
     // 延后一拍清理，避免更新按钮永久转圈；被删除或禁用时该调用会安全地无操作。
     setTimeout(() => {

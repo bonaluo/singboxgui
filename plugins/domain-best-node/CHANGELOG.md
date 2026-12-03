@@ -1,5 +1,40 @@
 # 变更记录
 
+## v2.2.0（2026-12-03）
+
+### 新增
+
+- **临时映射（ProvisionalTTL）**：可用性证据过期后，不再立即撤销映射；若过期时间在 `ProvisionalTTL`（默认 1440 分钟，0 关闭）宽限内，且选中节点的最新证据仍为 `ok`、节点仍在当前闭包，则条目转为 `provisional`，继续沿用上次节点并后台重算。重启后首次访问已缓存站点可直接走上次的最优节点，不必先等完整探测与质量测速。
+- **urltest 先行出站（UrltestFallback）**：为配置中每个含可用叶子的 `urltest` 组注入一个先行规则集（`rulesets/fb-<slot>.json`）与一条路由规则，排在节点规则之后。域名尚未算出结果（新域名、stale、failed）时立即加入先行规则集，先走原规则目标闭包里的第一个 urltest 子组（如「🎈 自动选择」）；算出最优节点后自动移出。
+- **加载期证据保留**：`pruneLoadedEvidence` 在宽限内保留 `chosen/lastChosen` 的过期 `ok` 证据，避免重启时证据先被删除、导致临时映射判定失效。注意：从 v2.1.x 升级时，旧版加载已清理的过期证据无法恢复，这类条目首次访问会重新学习。
+- **stale 复活**：允许清单内（证据过期/内核或监控停止/计算超时）的 `stale` 条目可在启动校验时按 `lastChosen` 复活为 provisional；规则变化、节点不存在、无可行节点不复活。
+- **先行路由生命周期**：`applyMapping`、`computeJob` 各终态、LRU 清理、停止/禁用/清空缓存、切换指标、重新计算全部都会正确清理先行条目；热重载时从内核 `config.json` 解析 `rs-fb-*` 规则并从 state 重建先行列表。
+- **面板**：新增 `provisional` 状态（「临时沿用上次节点」）、`↗️` 先行映射、临时映射宽限时间与先行规则集数量；详情显示 provisionalUntil、fallbackTag、链路失效标记。
+
+### 修复
+
+- **provisional 刷新状态机**：重算期间保持 `active/provisional` 状态（不再转 pending），避免 pending 的异常/超时分支留下「chosen 已撤销但规则集文件仍含域名」的半状态；`pump` 异常与 `sweep` 超时在宽限内优先恢复 provisional，超期才清理。
+- **早退路径状态不一致**：`computeJob` 的 group-missing / no-candidates 早退现在同时清空 chosen/verification/provisionalUntil 与先行条目。
+- **切换指标不再制造慢首访**：provisional 未超期时保留映射，只切换指标并后台重算；无新鲜证据的条目失效后才加入先行。
+- **规则变化保护**：路由规则整体指纹变化时同时失效 `active/provisional`，并给所有条目标记 `scopeInvalid`，禁止用旧 scope 复活或加入先行。该保护现已覆盖 `handleConnections` 的 failed/unavailable/pending/own-rule 快路径、`computeJob` 入口、`switchMetric` 复用路径与 `buildRuleSetContent`/`rebuildMappings`；只有 `analyzeConnection` 按当前连接重建 scope 后才能清除标记。
+- **先行文件回写**：`onCoreStarted` 重建先行列表后无条件回写全部 `fb-*` 文件（`added` 只统计新增，无法代表「只删不增」）；`rebuildFallbackMappings` 在 proxies 未就绪时不再清空现有列表。
+- **pending 转临时映射补写映射**：`sweep` pending 超时与 `pump` 异常分支在 `markProvisional` 成功后调用 `applyMapping`，避免「状态显示临时沿用，但 `rs-*`/`fb-*` 都没有该域名」的半状态。
+- **pending-resume 自愈**：不再预置 `refreshing=true`，避免 `computeJob` 的 pending+refreshing 守卫直接返回、任务不执行。
+- **lastChosen 提升**：`invalidateEntry` 与 `computeJob` 清空 chosen 前把当前节点提升为 `lastChosen`，复活时不会选到更早的节点。
+- **临时映射校验保护**：`provisionalStillValid` 在内核未运行/尚未注入、`runtime.slots` 为空时先保留临时映射，避免 `sweep` 批量误清除且无法复活。
+- **先行规则命中保护**：连接命中 `rs-fb-*` 但 entry 缺少可信原链路（含 `scopeInvalid`）时跳过并移出先行列表，不把 urltest 组误当成新的规则目标；只有节点规则命中才更新 `appliedAt/observedNode`。
+- **先行组可用性**：只为闭包中至少有一个可用叶子的 urltest 组生成先行规则；写文件失败的槽位不注入对应规则。
+
+### 配置
+
+- 新增 `ProvisionalTTL`（默认 `"1440"`）与 `UrltestFallback`（默认 `true`）；修改 `UrltestFallback` 需要重启内核。`ProvisionalTTL=0` 可关闭临时映射。
+
+### 验证
+
+- `tests/availability.test.mjs` 扩展到 35 项，全部通过：新增 `markProvisional`（宽限/超期/blocked/节点缺失/TTL=0/幂等）、`entryStillValid` 宽限保留、`validateCachedEntries` 复活与拒绝、`pruneLoadedEvidence` 证据保留与重启加载端到端、`resolveFallbackUrltest`、`ensureFallbackFor` + `applyMapping` 清理与手动固定保护、`buildFallbackContent` 过滤、`prepareInjection` 规则顺序/预填/关闭开关、`computeJob` provisional 刷新期间 status 写入序列断言（不会转 pending）与 `scopeInvalid` 拒绝、`provisionalStillValid` 未注入保留、`invalidateEntry` 提升 lastChosen、`rebuildFallbackMappings` 空 proxies 保护、`reconstructRuntimeFromConfig` 恢复节点与先行槽位等。
+- `node --check` 通过。
+- 真实客户端安装与站点验证待进行。
+
 ## v2.1.1（2026-11-30）
 
 ### 修复
