@@ -227,19 +227,34 @@ const setService = (status, port = 0) => {
   state.service = { status, port }
 }
 
+// 插件热重载/Service Worker 冷启动时，第一次探测可能失败；
+// 重试几次再判定离线，避免把瞬时空窗锁死成“服务未连接”。
+const SERVICE_RETRY_DELAYS_MS = [0, 300, 800]
+
+const probeService = async () => {
+  const response = await send({ type: 'targets' })
+  const connected = (response?.results || []).filter((item) => item && item.port)
+  return connected[0]?.port || 0
+}
+
 const loadTargets = async (manual = false) => {
   if (manual) {
     setService('checking')
     render()
   }
-  try {
-    const response = await send({ type: 'targets' })
-    const connected = (response?.results || []).filter((item) => item && item.port)
-    if (connected.length) setService('online', connected[0].port)
-    else setService('offline')
-  } catch {
-    setService('offline')
+  let port = 0
+  for (let attempt = 0; attempt < SERVICE_RETRY_DELAYS_MS.length; attempt++) {
+    const delay = SERVICE_RETRY_DELAYS_MS[attempt]
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+    try {
+      port = await probeService()
+    } catch {
+      port = 0
+    }
+    if (port) break
   }
+  if (port) setService('online', port)
+  else setService('offline')
   render()
 }
 
@@ -256,10 +271,14 @@ const query = async (keepNotice = false) => {
   state.query = domain
   if (!keepNotice) state.notice = null
   if (state.service.status === 'offline') {
-    state.view = { kind: 'offline', message: '' }
-    state.data = null
-    render()
-    return
+    // 服务可能刚重启完成：查询前重新探测一次，避免离线状态一直锁死
+    await loadTargets(true)
+    if (state.service.status === 'offline') {
+      state.view = { kind: 'offline', message: '' }
+      state.data = null
+      render()
+      return
+    }
   }
   state.view = { kind: 'loading', message: '' }
   state.data = null
