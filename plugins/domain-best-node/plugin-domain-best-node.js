@@ -44,7 +44,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.4.2'
+const DAO_PLUGIN_VERSION = 'v2.4.3'
 const DAO_STATS_VERSION = 2
 // 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
 const DAO_DIRECT_OUTBOUND = 'direct'
@@ -5398,29 +5398,54 @@ export default (Plugin) => {
             <Button size="small" @click="refresh">刷新</Button>
             <Button size="small" type="primary" :disabled="!coreRunning" @click="restartCore">重启内核</Button>
           </template>
-          <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:10px;">
-            <div><div style="opacity:.6">监控</div><b>{{ paused ? '已停止' : '运行中' }}</b></div>
-            <div><div style="opacity:.6">跟随启动</div><b>{{ autoStartupText }}</b></div>
-            <div><div style="opacity:.6">注入状态</div><b>{{ injected ? '已注入' : '未注入' }}</b></div>
-            <div><div style="opacity:.6">最优类型</div><b>{{ metricText }}</b></div>
-            <div><div style="opacity:.6">缓存 TTL</div><b>{{ ttlText }}</b></div>
-            <div><div style="opacity:.6">临时映射宽限</div><b>{{ provisionalText }}</b></div>
-            <div><div style="opacity:.6">注入方式</div><b>{{ ruleSetText }}</b></div>
-            <div><div style="opacity:.6">测速入口</div><b>{{ testText }}</b></div>
-            <div><div style="opacity:.6">缓存域名</div><b>{{ domainCount }}</b></div>
-            <div><div style="opacity:.6">直连域名</div><b>{{ directCount }}</b></div>
-            <div><div style="opacity:.6">直连缓存</div><b>{{ directTtlText }}</b></div>
-            <div><div style="opacity:.6">体验上报</div><b>{{ experienceText }}</b></div>
-            <div><div style="opacity:.6">队列 / 进行中</div><b>{{ queueText }}</b></div>
-            <div><div style="opacity:.6">节点健康</div><b>{{ healthText }}</b></div>
+          <div style="display:flex;align-items:center;gap:12px;padding:14px 14px 4px;">
+            <span
+              :style="{
+                width: '9px',
+                height: '9px',
+                borderRadius: '50%',
+                flex: 'none',
+                background: paused ? '#8c8c8c' : '#52c41a',
+                boxShadow: paused ? 'none' : '0 0 0 4px rgba(82,196,26,.16)',
+              }"
+            ></span>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:15px;font-weight:600;line-height:1.3;">{{ paused ? '监控已停止' : '监控运行中' }}</div>
+              <div style="font-size:12px;opacity:.6;margin-top:2px;">
+                {{ paused ? '当前不应用分流规则' : injected ? '分流规则已注入，按域名路由生效' : '监控已启动，规则尚未注入' }}
+              </div>
+            </div>
           </div>
-          <div v-if="!paused && !injected && coreRunning" style="margin:8px;padding:8px;border-radius:6px;background:rgba(255,170,0,.12);color:#d48806;">
+          <div style="padding:10px 14px 14px;">
+            <div style="font-size:12px;opacity:.55;margin:0 0 8px;">路由</div>
+            <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 14px;">
+              <div><div style="font-size:12px;opacity:.6;">最优类型</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ metricText }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">注入方式</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ ruleSetText }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">测速入口</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ testText }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">缓存 TTL</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ ttlText }}</div></div>
+            </div>
+            <div style="font-size:12px;opacity:.55;margin:14px 0 8px;">缓存与直连</div>
+            <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 14px;">
+              <div><div style="font-size:12px;opacity:.6;">缓存域名</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ domainCount }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">直连域名</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ directCount }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">直连缓存</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ directTtlText }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">临时映射宽限</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ provisionalText }}</div></div>
+            </div>
+            <div style="font-size:12px;opacity:.55;margin:14px 0 8px;">运行</div>
+            <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 14px;">
+              <div><div style="font-size:12px;opacity:.6;">跟随启动</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ autoStartupText }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">体验上报</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ experienceText }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">节点健康</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ healthText }}</div></div>
+              <div><div style="font-size:12px;opacity:.6;">队列 / 进行中</div><div style="font-size:14px;font-weight:600;margin-top:2px;">{{ queueText }}</div></div>
+            </div>
+          </div>
+          <div v-if="!paused && !injected && coreRunning" style="margin:0 14px 12px;padding:8px 10px;border-radius:6px;background:rgba(255,170,0,.12);color:#d48806;">
             监控已启动，但当前内核尚未注入分流规则，请点击右上角「重启内核」应用。
           </div>
-          <div v-if="paused && coreRunning" style="margin:8px;padding:8px;border-radius:6px;background:rgba(128,128,128,.12);opacity:.8;">
+          <div v-if="paused && coreRunning" style="margin:0 14px 12px;padding:8px 10px;border-radius:6px;background:rgba(128,128,128,.12);opacity:.8;">
             插件已停止，当前不应用分流规则。点击「启动」恢复运行（如需注入会提示重启内核）。
           </div>
-          <div v-if="injectionError" style="margin:8px;color:#d4380d;">最近一次注入错误：{{ injectionError }}</div>
+          <div v-if="injectionError" style="margin:0 14px 12px;color:#d4380d;">最近一次注入错误：{{ injectionError }}</div>
         </Card>
 
         <Card title="域名缓存">
@@ -5429,25 +5454,30 @@ export default (Plugin) => {
             <Button size="small" @click="recomputeAll">重新计算</Button>
             <Button size="small" @click="clearCache">清空缓存</Button>
           </template>
-          <Table :columns="columns" :data-source="rows" style="max-height:42vh;" />
-          <div style="padding:8px 8px 0;font-size:12px;opacity:.65;line-height:1.7;">
-            <div>映射：✅ 代理节点可用性证据有效且已写入 · 🔗 直连已验证并写入 · ⚠️ 临时沿用上次节点/软 TTL 已过期 · ↗️ 未算出结果，先行走 urltest 组 · ⏳ 尚未写入/未固定 · 暂停。</div>
-            <div>直连：状态为「直连」的域名已通过本机直连探测（任意 HTTP 响应，含 401/403），写入 rs-direct 规则集并跳过代理节点测速；到期后后台重探测，期间继续直连。</div>
-            <div>实际体验：Chrome 扩展上报页面 TTFB/加载耗时；直连体验过慢会自动暂停直连并转代理，浏览器菜单可强制直连/代理/恢复自动。</div>
-            <div>可用性证据过期后，宽限期（ProvisionalTTL）内继续沿用上次选中节点；超期或结构失效才撤销映射并回退原链路。无可行节点时不按延迟兜底。</div>
+          <div style="display:flex;align-items:baseline;gap:14px;padding:12px 14px 0;font-size:12px;opacity:.65;">
+            <span>共 <b>{{ totalRows }}</b> 个域名</span>
+            <span>直连 {{ directCount }}</span>
+            <span>代理 {{ proxyCount }}</span>
           </div>
-          <div v-if="!rows.length" style="padding:24px;text-align:center;opacity:.5;">暂无缓存域名</div>
+          <Table :columns="columns" :data-source="rows" style="max-height:42vh;" />
+          <div style="padding:10px 14px 0;font-size:12px;opacity:.6;line-height:1.7;">
+            映射：✅ 已写入 · 🔗 直连 · ⚠️ 临时沿用或已过期 · ↗️ 先行走 urltest · ⏳ 未写入。点击「详情」查看完整探测证据与命中规则。
+          </div>
+          <div style="padding:4px 14px 12px;font-size:12px;opacity:.6;line-height:1.7;">
+            直连域名通过本机探测（任意 HTTP 响应，含 401/403）后写入 rs-direct 规则集；实际体验由浏览器扩展上报，直连过慢会自动转代理。宽度不足时表格可横向滚动。
+          </div>
+          <div v-if="!rows.length" style="padding:28px;text-align:center;opacity:.5;">暂无缓存域名，打开网页产生连接后会自动计算</div>
           <div v-if="totalRows > rows.length" style="padding:8px;text-align:center;opacity:.5;">仅显示最近 {{ rows.length }} / {{ totalRows }} 条，请用搜索缩小范围</div>
         </Card>
 
         <Card title="策略组选择">
           <template #extra>
-            <span style="opacity:.6;font-size:12px;">候选范围 = 规则目标出站组的递归闭包；Selector 手动固定会按策略跳过</span>
+            <span style="opacity:.6;font-size:12px;">候选范围 = 规则目标出站组的递归闭包</span>
           </template>
           <Table :columns="groupColumns" :data-source="groups" />
-          <div style="padding:8px;font-size:12px;opacity:.65;line-height:1.7;">
-            <div>固定判定：<b>手动固定</b> = Selector 的当前选择是具体节点且不是默认项，按当前策略会跳过该组下的域名；<b>自动</b> = 指向默认项/子组，会从组内为域名挑最优；<b>自动测速</b> = URLTest 组，由 sing-box 自动选节点。</div>
-            <div>管控域名：按「规则目标出站组」统计。插件按域名直接指定节点，<b>不会修改策略组自身的当前选择</b>。</div>
+          <div style="padding:10px 14px 12px;font-size:12px;opacity:.6;line-height:1.7;">
+            <div>固定判定：<b>手动固定</b> = Selector 选中具体节点且非默认项，按策略跳过该组域名；<b>自动</b> = 指向默认项/子组，从组内挑最优；<b>自动测速</b> = URLTest 组由 sing-box 自动选节点。</div>
+            <div>管控域名按「规则目标出站组」统计；插件按域名直接指定节点，<b>不修改策略组自身的当前选择</b>。</div>
           </div>
         </Card>
 
@@ -5495,7 +5525,7 @@ export default (Plugin) => {
         }
 
         const columns = [
-          { title: '域名', key: 'domain', minWidth: '220px' },
+          { title: '域名', key: 'domain', minWidth: '200px' },
           {
             title: '状态',
             key: 'status',
@@ -5515,31 +5545,20 @@ export default (Plugin) => {
             },
           },
           {
-            title: '类型',
-            key: 'metric',
-            align: 'center',
-            customRender: ({ value }) => DAO_METRIC_TEXT[value] || value || '-',
-          },
-          { title: '可用性(ok/候选)', key: 'availability', align: 'center' },
-          { title: '实际体验', key: 'experience', minWidth: '140px' },
-          { title: '最优节点', key: 'chosen', minWidth: '180px' },
-          { title: '延迟(ms)', key: 'delay', align: 'center' },
-          { title: '速度(KB/s)', key: 'speed', align: 'center' },
-          { title: '评分', key: 'score', align: 'center' },
-          { title: '规则目标', key: 'outbound', minWidth: '140px' },
-          { title: '候选', key: 'candidates', align: 'center' },
-          { title: '命中规则', key: 'rule', minWidth: '220px' },
-          {
-            title: '过期时间',
-            key: 'expiresAt',
-            align: 'center',
-            customRender: ({ value }) => (value ? Plugins.formatRelativeTime(value) : '-'),
-          },
-          {
             title: '映射',
             key: 'applied',
             align: 'center',
             customRender: ({ value }) => value || '⏳',
+          },
+          { title: '最优节点', key: 'chosen', minWidth: '170px' },
+          { title: '实际体验', key: 'experience', minWidth: '130px' },
+          { title: '延迟(ms)', key: 'delay', align: 'right' },
+          { title: '速度(KB/s)', key: 'speed', align: 'right' },
+          {
+            title: '过期时间',
+            key: 'expiresAt',
+            align: 'right',
+            customRender: ({ value }) => (value ? Plugins.formatRelativeTime(value) : '-'),
           },
           {
             title: '操作',
@@ -5703,9 +5722,9 @@ export default (Plugin) => {
                 () => value,
               ),
           },
-          { title: '闭包节点', key: 'candidates', align: 'center' },
-          { title: '健康通过', key: 'health', align: 'center' },
-          { title: '管控域名（生效/缓存）', key: 'managed', align: 'center' },
+          { title: '闭包节点', key: 'candidates', align: 'right' },
+          { title: '健康通过', key: 'health', align: 'right' },
+          { title: '管控域名（生效/缓存）', key: 'managed', align: 'right' },
         ]
 
         const levelColor = (level) => {
@@ -5789,6 +5808,13 @@ export default (Plugin) => {
               (tick.value,
               Object.values(state.domains).filter(
                 (entry) => entry && (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND),
+              ).length),
+          ),
+          proxyCount: computed(
+            () =>
+              (tick.value,
+              Object.values(state.domains).filter(
+                (entry) => entry && entry.mode !== 'direct' && entry.chosen !== DAO_DIRECT_OUTBOUND,
               ).length),
           ),
           directTtlText: computed(

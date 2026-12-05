@@ -2,7 +2,7 @@
   {
     "id": "plugin-domain-best-node",
     "name": "域名最优节点",
-    "version": "v2.4.2",
+    "version": "v2.4.3",
     "group": "Extensions",
     "description": "按完整域名选择「对该站点真实可用且最快」的出站；先探测域名能否从本机直连，可直连则写入直连规则集并延长缓存（v2.3.0 直连优先），否则再对代理候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。v2.4.2 的实际体验上报提供独立 Chrome 扩展：把页面真实 TTFB/加载耗时上报给插件，直连体验慢会自动暂停直连并转代理，扩展弹窗也可强制当前域名直连/代理/自动。v2.2.0 的临时映射与 urltest 先行出站继续保留，显著缩短首次连接等待。",
     "tags": [
@@ -12,7 +12,7 @@
     "type": "Http",
     "url": "https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins/domain-best-node/plugin-domain-best-node.js",
     "path": "data/plugins/plugin-domain-best-node.js",
-    "hash": "bb1f92602ea1c1222abbc578672f74076c8aede53ac6ae386fe9a9e724fb56d6",
+    "hash": "62c319745245c99139ceb476ab26b7eaf8adafae7363fe0848df5d15a4da3ca3",
     "triggers": [
       "on::manual",
       "on::ready",

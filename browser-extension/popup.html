@@ -2,28 +2,44 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <title>GUI.for.SingBox 网络体验</title>
+    <title>网络体验 · GUI.for.SingBox</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <div class="header">
-      <strong>GUI.for.SingBox · 网络体验</strong>
-      <span id="targetStatus" class="muted">检测中…</span>
-    </div>
-    <div class="row">
-      <input id="domain" placeholder="域名，例如 hanime1.me" autocomplete="off" spellcheck="false" />
-      <button id="refreshState" class="plain">查询</button>
-    </div>
-    <div id="failedHint" class="hint" hidden></div>
-    <div class="buttons">
-      <button data-mode="direct">强制直连</button>
-      <button data-mode="proxy">强制代理</button>
-      <button data-mode="auto">恢复自动</button>
-    </div>
-    <pre id="stateBox" class="state">输入域名后点击查询</pre>
-    <div class="footer muted">
-      网站加载失败时工具栏弹窗仍可用；会自动填入本标签页上次失败的域名。
-    </div>
+    <header class="app-head">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true">
+          <circle cx="4" cy="10" r="2.1" />
+          <path d="M6.2 10h3.3M9.6 10l3.5-4.8M9.6 10l3.5 4.8" />
+          <circle cx="15" cy="5.2" r="1.9" />
+          <circle cx="15" cy="14.8" r="1.9" />
+        </svg>
+        <span>网络体验</span>
+      </div>
+      <button id="serviceStatus" class="service" type="button" data-state="checking" title="点击重新检测插件服务">
+        <span class="service-dot" aria-hidden="true"></span>
+        <span id="serviceText">检测中</span>
+      </button>
+    </header>
+
+    <form id="queryForm" class="query">
+      <input
+        id="domain"
+        placeholder="输入域名，如 hanime1.me"
+        autocomplete="off"
+        spellcheck="false"
+        autocapitalize="off"
+        aria-label="域名"
+      />
+      <button id="queryBtn" class="btn" type="submit">查询</button>
+    </form>
+
+    <div id="failedBanner" class="banner warn" role="status" hidden></div>
+
+    <main id="view" class="view" aria-live="polite"></main>
+
+    <footer class="app-foot">网站打不开时弹窗仍可用，会自动填入本标签页失败的域名。</footer>
+
     <script src="popup.js"></script>
   </body>
 </html>
