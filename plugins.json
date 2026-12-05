@@ -1,0 +1,285 @@
+[
+  {
+    "id": "plugin-domain-best-node",
+    "name": "域名最优节点",
+    "version": "v2.4.2",
+    "group": "Extensions",
+    "description": "按完整域名选择「对该站点真实可用且最快」的出站；先探测域名能否从本机直连，可直连则写入直连规则集并延长缓存（v2.3.0 直连优先），否则再对代理候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。v2.4.2 的实际体验上报提供独立 Chrome 扩展：把页面真实 TTFB/加载耗时上报给插件，直连体验慢会自动暂停直连并转代理，扩展弹窗也可强制当前域名直连/代理/自动。v2.2.0 的临时映射与 urltest 先行出站继续保留，显著缩短首次连接等待。",
+    "tags": [
+      "功能扩展",
+      "提升体验"
+    ],
+    "type": "Http",
+    "url": "https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins/domain-best-node/plugin-domain-best-node.js",
+    "path": "data/plugins/plugin-domain-best-node.js",
+    "hash": "bb1f92602ea1c1222abbc578672f74076c8aede53ac6ae386fe9a9e724fb56d6",
+    "triggers": [
+      "on::manual",
+      "on::ready",
+      "on::before::core::start",
+      "on::core::started",
+      "on::core::stopped"
+    ],
+    "hasUI": true,
+    "menus": {
+      "启动": "Start",
+      "停止": "Stop",
+      "清空缓存": "ClearCache",
+      "重新计算全部": "RecomputeAll",
+      "重启内核": "RestartCore"
+    },
+    "context": {
+      "profiles": {},
+      "subscriptions": {},
+      "rulesets": {},
+      "plugins": {},
+      "scheduledtasks": {}
+    },
+    "status": 0,
+    "configuration": [
+      {
+        "id": "ID_dbn_autostart",
+        "title": "跟随 GUI 自动启动",
+        "description": "开启后每次启动 GUI 时自动开始域名监控；默认关闭。停止状态下不注入分流规则，手动「启动」后才注入。",
+        "key": "AutoStartup",
+        "component": "Switch",
+        "value": false,
+        "options": []
+      },
+      {
+        "id": "ID_dbn_metric",
+        "title": "最优节点类型",
+        "description": "先判定站点可用性，再在可行节点内排序。延迟：只按可达延迟；下载质量：真实下载取最大吞吐；综合评分：吞吐与延迟加权（默认）。切换后会断开连接，并按已有可用性证据重选或重新测试。",
+        "key": "MetricType",
+        "component": "Radio",
+        "value": "Balanced",
+        "options": [
+          "延迟,Latency",
+          "下载质量,Quality",
+          "综合评分,Balanced"
+        ]
+      },
+      {
+        "id": "ID_dbn_ttl",
+        "title": "缓存时间（分钟）",
+        "description": "域名最优节点的缓存有效期，默认 60 分钟；过期后在后台刷新，刷新期间继续沿用当前映射。",
+        "key": "CacheTTL",
+        "component": "Input",
+        "value": "60",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_provisional",
+        "title": "临时映射宽限（分钟）",
+        "description": "选中节点的可用性证据 15 分钟后过期。宽限期内仍沿用上次选中的节点（首次访问不再回退到原路由），后台重算完成后再切换或撤销；0 = 关闭。默认 1440（24 小时），从证据过期时刻起算。",
+        "key": "ProvisionalTTL",
+        "component": "Input",
+        "value": "1440",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_urlfallback",
+        "title": "urltest 先行出站",
+        "description": "域名尚未算出结果时，先路由到原规则目标闭包里的第一个 urltest 子组（如「🎈 自动选择」）。只对已发现域名的后续连接生效；全新域名的第一条连接无法改道。修改后需重启内核。",
+        "key": "UrltestFallback",
+        "component": "Switch",
+        "value": true,
+        "options": []
+      },
+      {
+        "id": "ID_dbn_directfirst",
+        "title": "直连优先（国内可直连域名）",
+        "description": "先探测域名能否从本机直连（收到任意 HTTP 响应即算可直连，含 401/403；407/超时/连接重置除外），可直连就写直连映射并跳过代理节点测速。默认开启；修改后需重启内核注入直连测速用户名与直连规则。",
+        "key": "DirectFirst",
+        "component": "Switch",
+        "value": true,
+        "options": []
+      },
+      {
+        "id": "ID_dbn_directttl",
+        "title": "直连缓存时间（分钟）",
+        "description": "直连判定结果的缓存周期，默认 1440（24 小时），到期后台重新探测，期间继续沿用直连映射。直连通常比代理节点稳定，建议设置得比普通缓存时间更长。",
+        "key": "DirectCacheTTL",
+        "component": "Input",
+        "value": "1440",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_experience",
+        "title": "实际体验上报（浏览器扩展）",
+        "description": "开启后插件在本机启动 127.0.0.1 的 HTTP 服务，供 Chrome 扩展上报页面真实加载耗时；直连体验过慢会自动暂停直连并转代理，也可在扩展弹窗里手动强制直连/代理。默认开启。",
+        "key": "ExperienceEnabled",
+        "component": "Switch",
+        "value": true,
+        "options": []
+      },
+      {
+        "id": "ID_dbn_experienceport",
+        "title": "体验上报端口",
+        "description": "实际体验上报 HTTP 服务的起始端口，默认 20125；被占用时自动向后尝试 10 个端口。Chrome 扩展会按同一范围自动发现端口。",
+        "key": "ExperiencePort",
+        "component": "Input",
+        "value": "20125",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_experienceslow",
+        "title": "实际体验慢阈值（毫秒）",
+        "description": "直连页面 TTFB 超过该值（或加载耗时超过 3 倍）即认为实际体验慢，暂停直连并转代理。默认 800ms；可在浏览器菜单里强制直连覆盖。",
+        "key": "ExperienceSlowMs",
+        "component": "Input",
+        "value": "800",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_experienceblock",
+        "title": "直连暂停时长（分钟）",
+        "description": "实际体验慢后暂停直连的时长，默认 360（6 小时）；到期后允许重新尝试直连。浏览器菜单强制代理/直连不受该时长限制。",
+        "key": "ExperienceBlockMinutes",
+        "component": "Input",
+        "value": "360",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_latconc",
+        "title": "延迟测试并发数",
+        "description": "同时测试的节点数量，默认 8。",
+        "key": "LatencyConcurrency",
+        "component": "Input",
+        "value": "8",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_lattimeout",
+        "title": "延迟测试超时（毫秒）",
+        "description": "单个节点延迟测试超时，默认 3000。",
+        "key": "LatencyTimeout",
+        "component": "Input",
+        "value": "3000",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_qsample",
+        "title": "质量测试采样时长（毫秒）",
+        "description": "每个节点最多下载多长时间，默认 3000。",
+        "key": "QualitySampleMs",
+        "component": "Input",
+        "value": "3000",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_qmax",
+        "title": "质量测试最大下载量（KB）",
+        "description": "单个节点最多下载的数据量，默认 2048KB；达到上限会主动断开并按已下载字节计算速度。",
+        "key": "QualityMaxKB",
+        "component": "Input",
+        "value": "2048",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_qpre",
+        "title": "质量模式优先测速数量",
+        "description": "可用性探测通过后，优先对延迟最低的 N 个可行节点做串行下载测速，默认 6；其余可行节点按轮转补测，避免后面的节点永远测不到。0 表示对全部可行节点测速（很慢）。",
+        "key": "QualityPreFilterMax",
+        "component": "Input",
+        "value": "6",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_testport",
+        "title": "测速入口起始端口",
+        "description": "插件只占一个本地 127.0.0.1 测速端口（单 mixed 入站 + 每节点独立用户名），从该端口开始探测空闲端口。修改后需重启内核。",
+        "key": "TestPort",
+        "component": "Input",
+        "value": "20124",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_pin",
+        "title": "手动固定节点判定",
+        "description": "如何处理用户手动固定的节点。默认尊重链路中上层 Selector 的固定，但规则目标组本身仍由插件按域名优化。",
+        "key": "ManualPinPolicy",
+        "component": "Select",
+        "value": "chain",
+        "options": [
+          "尊重链路中的节点固定,chain",
+          "仅规则级固定,rule",
+          "任意非默认选择都跳过,strict"
+        ]
+      },
+      {
+        "id": "ID_dbn_ignorepin",
+        "title": "忽略固定判定的策略组",
+        "description": "命中这些关键词/正则的策略组即使被手动固定也不跳过。默认忽略「节点选择 / Select」，用于与「节点智能切换」插件共存（该插件会把节点选择组切到具体节点）。",
+        "key": "IgnorePinGroups",
+        "component": "InputList",
+        "value": [
+          "节点选择",
+          "Select"
+        ],
+        "options": []
+      },
+      {
+        "id": "ID_dbn_exclude",
+        "title": "排除节点关键词/正则",
+        "description": "可选。命中任意一条的节点不会作为候选。",
+        "key": "ExcludeNodes",
+        "component": "InputList",
+        "value": [],
+        "options": []
+      },
+      {
+        "id": "ID_dbn_infonode",
+        "title": "信息节点关键词/正则",
+        "description": "命中这些关键词或正则的节点在候选层直接排除，避免「剩余流量/套餐到期/距离下次重置」之类的信息节点参与测速。默认排除四项；清空后不排除任何信息节点。",
+        "key": "InfoNodePattern",
+        "component": "InputList",
+        "value": [
+          "剩余流量",
+          "套餐到期",
+          "到期时间",
+          "距离下次重置"
+        ],
+        "options": []
+      },
+      {
+        "id": "ID_dbn_udp",
+        "title": "同时接管 UDP（QUIC）",
+        "description": "默认只接管 TCP，避免覆盖现有的 QUIC 拦截规则。修改后需重启内核。",
+        "key": "IncludeUDP",
+        "component": "Switch",
+        "value": false,
+        "options": []
+      },
+      {
+        "id": "ID_dbn_maxdomains",
+        "title": "最大缓存域名数",
+        "description": "超过后按最久未使用清理，默认 2000。",
+        "key": "MaxDomains",
+        "component": "Input",
+        "value": "2000",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_logret",
+        "title": "调试日志保留条数",
+        "description": "默认 2000。",
+        "key": "LogRetention",
+        "component": "Input",
+        "value": "2000",
+        "options": []
+      },
+      {
+        "id": "ID_dbn_verbose",
+        "title": "输出详细控制台日志",
+        "description": "开启后会在 DevTools 控制台输出更多调试信息。",
+        "key": "VerboseLog",
+        "component": "Switch",
+        "value": false,
+        "options": []
+      }
+    ],
+    "disabled": false,
+    "author": "bonaluo"
+  }
+]

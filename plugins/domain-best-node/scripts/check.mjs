@@ -91,14 +91,14 @@ globalThis.Vue = {
 }
 globalThis.Plugins = {}
 globalThis.__GUI_FOR_CORES_PLUGIN_CONTEXT__ = {
-  'domain-best-node': { id: 'domain-best-node', name: '域名最优节点' },
+  'plugin-domain-best-node': { id: 'plugin-domain-best-node', name: '域名最优节点' },
 }
 
 try {
   let code = source
   for (const pattern of rewritePatterns) code = code.replace(pattern, 'export const $1')
   const hostSource = [
-    `const Plugin = globalThis.__GUI_FOR_CORES_PLUGIN_CONTEXT__?.["domain-best-node"]`,
+    `const Plugin = globalThis.__GUI_FOR_CORES_PLUGIN_CONTEXT__?.["plugin-domain-best-node"]`,
     code,
   ].join('\n')
   const url = `data:text/javascript;base64,${Buffer.from(hostSource, 'utf8').toString('base64')}`
@@ -106,7 +106,7 @@ try {
   if (typeof mod.default !== 'function') {
     throw new Error('default 必须是工厂函数')
   }
-  const hooks = mod.default(globalThis.__GUI_FOR_CORES_PLUGIN_CONTEXT__['domain-best-node'])
+  const hooks = mod.default(globalThis.__GUI_FOR_CORES_PLUGIN_CONTEXT__['plugin-domain-best-node'])
   const required = [
     'onRun',
     'onReady',

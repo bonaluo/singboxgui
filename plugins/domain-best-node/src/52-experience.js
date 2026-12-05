@@ -67,7 +67,7 @@
     const exp = state.experience[domain] || null
     return {
       ok: true,
-      plugin: 'domain-best-node',
+      plugin: 'plugin-domain-best-node',
       version: DAO_PLUGIN_VERSION,
       domain,
       mode:

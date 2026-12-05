@@ -1,6 +1,9 @@
-# 追加到 GUI 的 data/plugins.yaml 末尾（该文件顶层是数组）。
-# 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
-- id: domain-best-node
+# 发布条目（与仓库根 plugins.json 保持同步）。
+# 推荐通过自建插件源安装/更新：
+#   https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
+# 手动安装时，需先把 plugin-domain-best-node.js 复制到 data/plugins/，
+# 再在 GUI 关闭状态下把本条目合并进 data/plugins.yaml。
+- id: plugin-domain-best-node
   name: 域名最优节点
   version: v2.4.2
   group: Extensions
@@ -8,8 +11,10 @@
   tags:
     - 功能扩展
     - 提升体验
-  type: File
+  type: Http
+  url: https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins/domain-best-node/plugin-domain-best-node.js
   path: data/plugins/plugin-domain-best-node.js
+  hash: "bb1f92602ea1c1222abbc578672f74076c8aede53ac6ae386fe9a9e724fb56d6"
   triggers:
     - on::manual
     - on::ready
@@ -219,5 +224,3 @@
       value: false
       options: []
   disabled: false
-  install: false
-  installed: false

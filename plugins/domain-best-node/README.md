@@ -12,7 +12,7 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 >
 > v2.2.0 新增**首次连接加速**：可用性证据过期后，在 `ProvisionalTTL` 宽限期内继续沿用上次选中的节点（临时映射），后台重算完成后再切换或撤销；尚未算出结果的域名先走原规则目标闭包里的 **urltest 子组**（如「🎈 自动选择」）。v2.1.1 起采用 **available-first（可用性优先）**：先对全部候选做站点状态探测，只有新鲜 `2xx` 证据的节点才进入可行集；延迟/吞吐只在可行集内排序。没有可行节点时不固定、不按延迟猜测，回退原路由。
 
-- 插件 id：`domain-best-node`
+- 插件 id：`plugin-domain-best-node`
 - 版本：`v2.4.2`
 - 类型：`File`
 - 入口文件：[plugin-domain-best-node.js](plugin-domain-best-node.js)
@@ -161,7 +161,7 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
      "tag": "dao-rs-0",
      "type": "local",
      "format": "source",
-     "path": "<GUI目录>/data/third/domain-best-node/rulesets/rs-0.json"
+     "path": "<GUI目录>/data/third/plugin-domain-best-node/rulesets/rs-0.json"
    }
    ```
 
@@ -226,26 +226,28 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 
 ## 安装
 
-### 1. 复制插件源码
+### 方式一：从自建插件源安装（推荐）
 
-把 [plugin-domain-best-node.js](plugin-domain-best-node.js) 复制到 GUI 目录：
+在 GUI「插件」页 → 右上角设置（插件源）中添加：
 
-```bash
-# <GUI目录> 指 GUI.for.SingBox 的安装目录（其下应有 data/plugins/）
-cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
+```text
+https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 ```
 
+刷新插件源后，在插件中心找到「域名最优节点」，点「添加」。GUI 会下载构建产物到 `data/plugins/plugin-domain-best-node.js`，并写入插件条目。
+
+### 方式二：手动安装
+
+1. 把 [plugin-domain-best-node.js](plugin-domain-best-node.js) 复制到 `<GUI目录>/data/plugins/`。
+2. 在客户端**完全退出**时，把 [plugins.entry.yaml](plugins.entry.yaml) 的条目合并进 `<GUI目录>/data/plugins.yaml`。按 `id` 替换旧条目，不要重复追加。
+3. 重启客户端。
+
 > `data/plugins/` 下的副本是客户端实际加载的文件；本仓库是源码与文档的版本管理源。修改后需要同步复制。
+> 如果客户端仍在运行（关闭窗口不等于退出），它会在保存插件状态时用内存中的旧列表覆盖 `plugins.yaml`。
 
-### 2. 追加插件条目
+### 启动插件
 
-把 [plugins.entry.yaml](plugins.entry.yaml) 的内容追加到 `<GUI目录>/data/plugins.yaml` 末尾（该文件顶层是数组）。
-
-> 如果客户端正在运行，它可能会在保存插件状态时覆盖 `plugins.yaml`。建议先关闭客户端再修改。
-
-### 3. 重启客户端并启动插件
-
-重启 GUI.for.SingBox，在「插件」页应出现 **域名最优节点**。插件默认处于停止状态（`AutoStartup` 默认关闭）。
+在「插件」页应出现 **域名最优节点**。插件默认处于停止状态（`AutoStartup` 默认关闭）。
 
 - 右键插件 →「启动」；如果内核尚未注入，会提示重启内核 → 同意后注入。
 - 首次注入会新增 **1 个本地端口**（默认 20124）、「节点数量」个 `rs-*` local 规则集，以及每个含可用叶子的 `urltest` 组一个 `fb-*` 先行规则集与对应先行路由（`UrltestFallback` 关闭时不生成）。
@@ -253,20 +255,36 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
 
 ### 升级
 
+推荐在插件中心先刷新插件源，再在插件详情点「更新」；GUI 会按 `version/hash` 下载新 js 并热重载代码。
+
+手动升级：
+
 1. 用新版本覆盖 `data/plugins/plugin-domain-best-node.js`。
-2. 在插件页右键 → 「Develope/编辑」重新加载，或重启客户端。
+2. 在插件页右键 →「重新加载」，或重启客户端。
 3. v1 → v2 的旧缓存会在加载时迁移为「待重新计算」，不会套用旧语义。
-4. 注入结构已变化（新增先行规则集），升级后需要重启内核一次。
+4. 注入结构变化（新增规则集/测速用户名）时，升级后需要重启内核一次。
 5. v2.1.x 升级到 v2.2.0：若状态文件中仍保留选中节点的过期 `ok` 证据，下次内核启动会自动转成临时映射；旧版加载时会清理过期证据，这类条目可能已没有证据，首次访问会重新学习，之后再重启即可享受临时映射加速。
 6. v2.2.x 升级到 v2.3.0：直连优先默认开启，升级后需要重启内核一次，注入直连测速用户名和 `rs-direct` 规则集；不想自动直连可把 `DirectFirst` 设为关闭。旧缓存中的代理映射会在重启后继续生效，已存在的直连条目需要新的注入结构才能写入。
 7. v2.3.0 升级到 v2.4.2：复制新 `plugin-domain-best-node.js` 并重新加载插件/GUI 即可；实际体验上报服务在 GUI 侧启动，**不需要重启内核**。浏览器侧是独立项目 `browser-extension/`，按自己的 README 以「加载已解压的扩展程序」方式加载 Chrome 扩展；插件元数据会自动补齐 `Experience*` 配置项。
 
+### 从旧 id 迁移
+
+旧版本使用 id `domain-best-node`；自建插件源版本使用 `plugin-domain-best-node`。两者不能同时启用（会重复注入 `dao-*` 规则）。
+
+1. 完全退出 GUI（确认任务管理器里没有 `GUI.for.SingBox.exe` 与 `sing-box.exe`）。
+2. 备份 `data/plugins.yaml`、`data/third/domain-best-node/`、`data/user.yaml`。
+3. 从 `data/plugins.yaml` 删除 `- id: domain-best-node` 整个条目。
+4. 把 `data/third/domain-best-node/` 复制为 `data/third/plugin-domain-best-node/`（保留缓存与规则集）。
+5. 把 `data/user.yaml` 中 `pluginSettings.domain-best-node` 复制为 `pluginSettings.plugin-domain-best-node`。
+6. 启动 GUI，从插件源安装 `plugin-domain-best-node`，再重启内核一次让注入按新配置重建。
+7. 确认旧规则集目录与旧条目不再被引用后再删除旧目录。
+
 ### 卸载
 
 1. 关闭客户端。
-2. 从 `data/plugins.yaml` 删除 `- id: domain-best-node` 整个条目。
+2. 从 `data/plugins.yaml` 删除 `- id: plugin-domain-best-node` 整个条目。
 3. 删除 `data/plugins/plugin-domain-best-node.js`。
-4. 删除 `data/third/domain-best-node/`（状态与规则集文件）。
+4. 删除 `data/third/plugin-domain-best-node/`（状态与规则集文件）。
 5. 重启客户端与内核（确保内核配置中不再引用 `dao-*` 规则集）。
 
 ---
@@ -375,12 +393,12 @@ cp plugin-domain-best-node.js "<GUI目录>/data/plugins/"
 
 | 路径 | 内容 |
 |---|---|
-| `data/third/domain-best-node/state.json` | 域名缓存、测试结果、日志、归档、节点健康/熔断状态、实际体验/手动覆盖 |
-| `data/third/domain-best-node/state.json.bak` | 上一次成功保存的备份 |
-| `data/third/domain-best-node/rulesets/rs-<slot>.json` | 每个节点的 local 规则集文件 |
-| `data/third/domain-best-node/rulesets/fb-<slot>.json` | 每个 urltest 组的先行规则集文件（v2.2.0） |
-| `data/third/domain-best-node/rulesets/rs-direct.json` | 直连域名规则集（v2.3.0） |
-| `data/.cache/domain-best-node/` | 质量测速临时文件（测试后立即删除） |
+| `data/third/plugin-domain-best-node/state.json` | 域名缓存、测试结果、日志、归档、节点健康/熔断状态、实际体验/手动覆盖 |
+| `data/third/plugin-domain-best-node/state.json.bak` | 上一次成功保存的备份 |
+| `data/third/plugin-domain-best-node/rulesets/rs-<slot>.json` | 每个节点的 local 规则集文件 |
+| `data/third/plugin-domain-best-node/rulesets/fb-<slot>.json` | 每个 urltest 组的先行规则集文件（v2.2.0） |
+| `data/third/plugin-domain-best-node/rulesets/rs-direct.json` | 直连域名规则集（v2.3.0） |
+| `data/.cache/plugin-domain-best-node/` | 质量测速临时文件（测试后立即删除） |
 
 ---
 
@@ -649,7 +667,7 @@ node scripts/check.mjs
 
 ### 插件 id 注意事项
 
-自定义插件 id **不能以 `plugin-` 开头**，否则 GUI 会把它当作 Plugin-Hub 远端插件去查找并报错。本插件使用 `domain-best-node`。
+本插件 id 为 `plugin-domain-best-node`，**必须**以 `plugin-` 开头：GUI 的 `_doUpdatePlugin` 只对 `plugin-` 前缀的插件走插件源下载分支；不以 `plugin-` 开头的 File 插件，点「更新」只会重读本地文件，不会拉取远端新版本。
 
 ---
 

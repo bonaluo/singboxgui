@@ -9,6 +9,12 @@
 - **弹窗支持任意域名**：除当前标签页外，也可手动输入域名；实际连接链路与映射不一致时提示旧连接尚未关闭。
 - 插件配置项标题/说明从 ScriptCat 更新为 Chrome 扩展；本地 HTTP 接口、单测与分流逻辑不变。
 
+### 发布
+
+- 插件 id 改为 `plugin-domain-best-node`，类型改为 `Http`；仓库根新增 `plugins.json` 作为自建插件源索引，GUI 插件中心添加源后可直接安装并通过「更新」按钮升级。
+- 新增 `scripts/release.mjs`：从构建产物读取版本与 sha256，同步 `plugins.json` 与 `plugins.entry.yaml`；CI 校验索引与产物一致。
+- 旧 id `domain-best-node` 的迁移步骤见 README「从旧 id 迁移」。
+
 ### 验证
 
 - `tests/availability.test.mjs` 保持 47/47 通过；`node --check` 通过。

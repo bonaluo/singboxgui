@@ -178,7 +178,7 @@ function createHarness({ proxies = {}, download } = {}) {
     usePluginsStore: () => null,
   }
   const Plugin = {
-    id: 'domain-best-node',
+    id: 'plugin-domain-best-node',
     name: '域名最优节点',
     status: 0,
     MetricType: 'Quality',
@@ -1294,7 +1294,7 @@ test('restart load：保留宽限内过期 ok 证据，并在注入校验时转 
   Plugin.ProvisionalTTL = '60'
   const now = Date.now()
   files.set(
-    'data/third/domain-best-node/state.json',
+    'data/third/plugin-domain-best-node/state.json',
     JSON.stringify({
       version: 2,
       statsVersion: 2,
@@ -1544,7 +1544,7 @@ test('computeJob：直连成功时跳过代理节点测速并写入直连规则�
     assert.ok(runtime.directDomains.includes('direct.test'))
 
     await internals.writeDirectFile(true)
-    const directFile = files.get('data/third/domain-best-node/rulesets/rs-direct.json')
+    const directFile = files.get('data/third/plugin-domain-best-node/rulesets/rs-direct.json')
     assert.ok(directFile)
     assert.ok(JSON.parse(directFile).rules[0].domain.includes('direct.test'))
     const nodeFiles = [...files.entries()].filter(([file]) => /\/rs-\d+\.json$/.test(file))
@@ -1738,13 +1738,13 @@ test('prepareInjection：直连优先注入直连用户名、规则集与路由�
     assert.ok(tags.indexOf('dao-rs-direct') < tags.findIndex((tag) => /-rs-\d+$/.test(tag)))
     assert.ok(result.route.rule_set.some((item) => item.tag === 'dao-rs-direct'))
 
-    const directFile = files.get('data/third/domain-best-node/rulesets/rs-direct.json')
+    const directFile = files.get('data/third/plugin-domain-best-node/rulesets/rs-direct.json')
     assert.ok(directFile)
     assert.ok(JSON.parse(directFile).rules[0].domain.includes('direct.test'))
     assert.equal(runtime.directInjected, true)
     assert.equal(runtime.directUser, 'daoud')
     assert.equal(runtime.directUserAvailable, true)
-    const nodeFile = files.get('data/third/domain-best-node/rulesets/rs-0.json')
+    const nodeFile = files.get('data/third/plugin-domain-best-node/rulesets/rs-0.json')
     assert.ok(nodeFile)
     assert.ok(!nodeFile.includes('direct.test'))
   } finally {
@@ -1805,7 +1805,7 @@ test('reconstructRuntimeFromConfig：恢复直连规则集、直连用户名与�
     assert.equal(runtime.directUserAvailable, true)
     assert.equal(runtime.directUser, 'daoud')
     assert.ok(runtime.directDomains.includes('direct.test'))
-    const directFile = files.get('data/third/domain-best-node/rulesets/rs-direct.json')
+    const directFile = files.get('data/third/plugin-domain-best-node/rulesets/rs-direct.json')
     assert.ok(directFile)
     assert.ok(JSON.parse(directFile).rules[0].domain.includes('direct.test'))
   } finally {

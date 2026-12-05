@@ -4,7 +4,7 @@
 
 - 扩展负责采集真实页面加载体验，并调用本机插件暴露的 HTTP 接口；
 - 每个插件自己实现交互接口（`/report`、`/state`、`/override`），扩展只是通用客户端；
-- 第一个接入的插件是 [domain-best-node](../plugins/domain-best-node/README.md)，后续插件可以在 `background.js` 的 `TARGETS` 里追加目标。
+- 第一个接入的插件是 [plugin-domain-best-node](../plugins/domain-best-node/README.md)，后续插件可以在 `background.js` 的 `TARGETS` 里追加目标。
 
 > 扩展是独立项目，不写入任何 sing-box 插件源码，也不随插件加载。
 
@@ -47,7 +47,7 @@ browser-extension/
 ```js
 const TARGETS = [
   {
-    name: 'domain-best-node',
+    name: 'plugin-domain-best-node',
     ports: [20125, 20126, 20127, 20128, 20129, 20130, 20131, 20132, 20133, 20134],
     token: 'dao-experience-v1',
   },
@@ -69,7 +69,7 @@ content script 在页面 `load` 后约 2.5 秒上报一次：
 - Navigation Timing：TTFB、DOMContentLoaded、load、transferSize；
 - 按 host 聚合的 Resource Timing：请求数、字节数、最大 TTFB、最大耗时（最多 30 个 host）。
 
-`domain-best-node` 会这样使用：
+`plugin-domain-best-node` 会这样使用：
 
 - 直连页面 TTFB ≥ `ExperienceSlowMs`（默认 800ms）或加载耗时 ≥ 3 倍阈值 → 暂停该域名直连（`ExperienceBlockMinutes`，默认 6 小时）并转代理；
 - 子资源/API 的 host 命中阈值 → 暂停对应直连域名；
@@ -102,7 +102,7 @@ curl -H "x-dao-token: dao-experience-v1" \
   "http://127.0.0.1:20125/state?domain=github.com"
 ```
 
-应返回 JSON，且 `plugin` 为 `domain-best-node`。
+应返回 JSON，且 `plugin` 为 `plugin-domain-best-node`。
 
 模拟慢体验上报：
 
@@ -124,7 +124,7 @@ curl -X POST "http://127.0.0.1:20125/override" \
 
 浏览器端测试：
 
-1. 在 Chrome 加载扩展，点击工具栏图标，确认顶部显示 `domain-best-node:20125`。
+1. 在 Chrome 加载扩展，点击工具栏图标，确认顶部显示 `plugin-domain-best-node:20125`。
 2. 打开一个正常页面，2.5 秒后检查插件面板「实际体验」列。
 3. 把某个域名强制直连到不可达的站点，等页面加载失败；再次点扩展图标，确认域名自动填入失败站点，点「强制代理」后刷新页面。
 4. 在插件面板/`state.json` 确认 `overrides[domain]` 与映射变化。
@@ -139,4 +139,4 @@ curl -X POST "http://127.0.0.1:20125/override" \
 ## 版本
 
 - Chrome 扩展：`v1.0.1`
-- 首个接入插件：`domain-best-node v2.4.2+`
+- 首个接入插件：`plugin-domain-best-node v2.4.2+`

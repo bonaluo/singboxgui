@@ -4,7 +4,7 @@
 // 以后新增插件时，在这里追加一个 target（name/ports/token）即可。
 const TARGETS = [
   {
-    name: 'domain-best-node',
+    name: 'plugin-domain-best-node',
     ports: [20125, 20126, 20127, 20128, 20129, 20130, 20131, 20132, 20133, 20134],
     token: 'dao-experience-v1',
   },
