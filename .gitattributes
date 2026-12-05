@@ -1,0 +1,3 @@
+# 插件源码与构建产物统一使用 LF：
+# core.autocrlf 转成 CRLF 会破坏构建逐字节校验和测试 harness 的文本锚点。
+plugins/domain-best-node/** text eol=lf

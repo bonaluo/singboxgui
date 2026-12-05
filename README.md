@@ -16,7 +16,9 @@ singboxgui/
 │  └─ domain-best-node/
 │     ├─ README.md
 │     ├─ CHANGELOG.md
-│     ├─ plugin-domain-best-node.js
+│     ├─ plugin-domain-best-node.js   # 构建产物，复制到 GUI 的文件
+│     ├─ src/                          # 源码分片，日常修改入口
+│     ├─ scripts/                      # build.mjs / check.mjs
 │     ├─ plugins.entry.yaml
 │     └─ tests/
 └─ browser-extension/              # 共享浏览器侧（多个插件可接入）
@@ -30,7 +32,7 @@ singboxgui/
 
 见各插件目录下的 README。通用步骤：
 
-1. 把 `plugin-<id>.js` 复制到 GUI 的 `data/plugins/`。
+1. 把 `plugin-<id>.js` 复制到 GUI 的 `data/plugins/`。该文件是 `src/` 的构建产物，不要直接修改；改源码后运行 `node scripts/build.mjs`。
 2. 把 `plugins.entry.yaml` 追加到 GUI 的 `data/plugins.yaml`（客户端关闭时操作）。
 3. 重启客户端；如插件要求，重启内核。
 

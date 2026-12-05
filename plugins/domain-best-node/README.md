@@ -609,6 +609,22 @@ v1.0.0 的历史验证见 [CHANGELOG.md](CHANGELOG.md)。v2.0.0 使用 GUI.for.S
 
 ## 开发说明
 
+### 源码组织与构建
+
+`plugin-domain-best-node.js` 是**构建产物**，日常修改请编辑 `src/` 下的源码分片；产物由 `scripts/build.mjs` 按 `src/manifest.json` 的顺序逐字节拼接生成。
+
+```bash
+# 修改 src/ 后重新生成单文件
+node scripts/build.mjs
+
+# 构建一致性 + 语法 + 宿主加载冒烟 + 回归测试
+node scripts/check.mjs
+```
+
+为什么必须是单文件：GUI 的 File 插件只读取一个 `plugin.path`，把源码放进 Blob URL 后 `import()`；Blob 模块无法解析相对 `import`，安装、更新、删除也只认入口文件。因此 `src/` 只用于开发组织，发布物始终是根目录的单文件。
+
+片段共享同一个 `export default (Plugin) => { ... }` 闭包作用域，不要在片段中写 `import` / `export` / `require`，也不要在多个片段中声明同名顶层 `const`。目录与顺序说明见 [src/README.md](src/README.md)。
+
 ### 使用的插件钩子
 
 | 钩子 | 用途 |
