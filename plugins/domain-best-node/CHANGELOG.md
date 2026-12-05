@@ -1,5 +1,94 @@
 # 变更记录
 
+## v2.4.2（2026-12-06）
+
+### 变更
+
+- **浏览器侧改为独立 Chrome MV3 扩展**：移除 ScriptCat 用户脚本，改为 `browser-extension/` 下的 Chrome 扩展（manifest v3 + background service worker + content script + popup）。
+- **站点加载失败仍可切换策略**：`webNavigation.onErrorOccurred` 记录每个标签页最后失败的域名；点工具栏弹窗即可自动填入失败域名并选择强制代理/强制直连/恢复自动，不再依赖目标网页能否加载。
+- **弹窗支持任意域名**：除当前标签页外，也可手动输入域名；实际连接链路与映射不一致时提示旧连接尚未关闭。
+- 插件配置项标题/说明从 ScriptCat 更新为 Chrome 扩展；本地 HTTP 接口、单测与分流逻辑不变。
+
+### 验证
+
+- `tests/availability.test.mjs` 保持 47/47 通过；`node --check` 通过。
+- Chrome 扩展需在 `chrome://extensions` 以「加载已解压的扩展程序」方式手动加载；重点验证“站点打不开时弹窗改回代理/自动”。
+
+## v2.4.1（2026-12-06）
+
+### 修复
+
+- **映射切换不会重路由旧连接**：sing-box 只对新连接应用规则。现在：
+  - 直连 → 代理/自动（体验慢、浏览器菜单强制代理、直连探测失败、校验撤销）会在新规则集写入后关闭该域名的旧连接；
+  - 自动直连探测成功后关闭该域名旧代理连接，让新连接走已验证的直连；
+  - **手动强制直连不自动关闭旧连接**，避免直连实际不可达时把仍可用的代理连接断掉；如果 30 分钟内有过直连探测失败，`/override`/面板会返回警告。
+- **体验上报按实际连接链路归因**：`handleExperienceReport` 读取 Clash API `/connections` 中该域名最新连接的 `chains[0]`，区分 `direct` 与代理节点，避免把旧代理连接的 220ms 误记成直连体验、进而错误撤销/保留直连映射；按 host 聚合的资源上报同样使用实际链路。
+- **体验服务自愈**：`ensureExperienceServer` 通过 `Plugins.ListServer()` 校验服务是否仍存在；GUI/插件热重载把服务停掉后，60 秒看门狗会重新启动，并在端口变化后由浏览器脚本重新发现。
+- **直连探测失败留痕**：失败时记录 `directProbeFailedAt/directProbeStatus/directProbeReason`，手动强制直连时用于警告。
+
+### 配置
+
+- 无新增配置项；`ExperienceEnabled`/`ExperiencePort`/`ExperienceSlowMs`/`ExperienceBlockMinutes` 沿用 v2.4.0。
+
+### 验证
+
+- `tests/availability.test.mjs` 扩展到 47 项，全部通过：新增“按实际连接链路归因，旧代理连接的慢体验不撤销直连映射”；原有体验上报用例改为异步并继续通过。
+- `node --check` 通过。
+- 浏览器脚本同步升级到 `v1.1.1`，菜单通知会显示插件返回的警告。
+
+## v2.4.0（2026-12-06）
+
+### 新增
+
+- **实际体验上报（ExperienceEnabled）**：插件在本机 `127.0.0.1` 启动 HTTP 服务（默认端口 20125，最多向后尝试 10 个），接收独立浏览器脚本上报的 Navigation/Resource Timing。接口：`GET /state`、`POST /report`、`POST /override`，固定 token `dao-experience-v1`。
+- **直连慢自动转代理**：直连条目的页面 TTFB ≥ `ExperienceSlowMs`（默认 800ms）或加载耗时 ≥ 3 倍阈值时，写入 `blockDirectUntil`（默认 6 小时）、撤销直连映射并立即触发代理节点优化；按 host 聚合的资源/API 慢同样处理（覆盖 GitHub 主页面快但静态资源/API 慢的场景）。
+- **代理慢重新挑节点**：代理条目连续 2 次上报超阈值时强制重算该域名。
+- **浏览器菜单覆盖**：`/override` 支持 `auto`/`direct`/`proxy`；手动覆盖持久化在 `state.json`，优先于自动判定；强制直连不依赖探测，并清除该域名的直连暂停。
+- **独立浏览器项目**：用户脚本放在顶层 `browser-extension/`，不写入 sing-box 插件目录、不随插件加载；sing-box 插件只保留与浏览器交互的本地 HTTP 接口。
+- **面板**：域名表增加「实际体验」列；详情显示 TTFB/加载/DCL/资源数/路由、手动覆盖和直连暂停时间；状态卡增加体验上报端口/域名数。
+
+### 配置
+
+- 新增 `ExperienceEnabled`（默认 true）、`ExperiencePort`（默认 `"20125"`）、`ExperienceSlowMs`（默认 `"800"`）、`ExperienceBlockMinutes`（默认 `"360"`）。
+- 实际体验服务在 GUI 侧启动，修改端口/开关不需要重启内核；浏览器菜单的覆盖实时写规则集并热加载。
+
+### 验证
+
+- `tests/availability.test.mjs` 扩展到 46 项，全部通过：新增 `handleExperienceReport` 慢/正常两条路径、`setDomainOverride` 三种模式、`experienceRequestHandler` 鉴权/OPTIONS/上报/状态查询；原有 42 项继续通过。
+- `node --check` 通过。
+- 浏览器脚本为独立项目，需在 ScriptCat 中手动安装验证。
+
+## v2.3.0（2026-12-06）
+
+### 新增
+
+- **直连优先（DirectFirst）**：代理节点探测前，先用测速入口新增的 `<prefix>ud` 直连用户名访问 `https://<域名>[:端口]/`（Range 2KB / 2 秒）。收到任意 HTTP 状态码即视为可直连（含 401/403/5xx；407 代理认证、超时、连接重置除外），写入 `rulesets/rs-direct.json` 并跳过全部代理节点可用性/质量探测；探测失败才进入原有代理节点优化。
+- **直连缓存（DirectCacheTTL）**：直连判定结果默认缓存 1440 分钟（24 小时），到期后台重探测；期间继续沿用直连映射。直连证据过期但仍在 `ProvisionalTTL` 宽限内时继续直连，超出宽限才撤销并回到代理优化。
+- **直连路由注入**：新增 `<prefix>-rs-direct` local 规则集定义与 `rule_set=dao-rs-direct → direct` 路由，排在节点路由之前；直连域名写入 `rs-direct.json`，同时从所有节点/先行规则集中移除。`direct` 出站不存在时自动补一个内置 direct（若同名 tag 不是 direct 类型则跳过直连注入）。
+- **面板**：新增“直连”状态、🔗 直连映射标记、直连域名数、直连缓存时间；详情显示路由模式、直连证据（HTTP 状态/TTFB/有效期）与直连映射状态；策略组“管控域名”不再统计直连条目。
+- **热重载/重启恢复**：`reconstructRuntimeFromConfig` 从运行内核恢复直连规则集、`daoud` 用户名与直连域名；`rebuildMappings`/`clearMappings`/`resetRuntimeMapping` 同步维护直连规则集。
+- **配置元数据自愈**：`ensurePluginMetadata` 为老安装补齐 `DirectFirst`（默认开启）与 `DirectCacheTTL`（默认 `"1440"`）。
+
+### 修复与行为
+
+- **直连条目独立校验**：`validateCachedEntries` 不再要求 `chosen` 在代理节点闭包中；直连条目只校验直连证据、`DirectCacheTTL`、`ProvisionalTTL` 宽限与 `scopeInvalid`。证据缺失/超出宽限时撤销并清空 `directEvidence`。
+- **直连探测失败回退**：`computeJob` 直连失败（含 407/超时）时撤销直连映射并继续代理节点优化；`demoteDirectEntry` 把 `mode` 改回 `proxy`、清空 `directEvidence` 与 `chosen`。
+- **直连入口未就绪保护**：热重载到旧内核（无 `daoud` 用户名）时 `runtime.directUserAvailable=false`，跳过直连探测；407 时记录警告并停止本次会话的直连探测，提示重启内核。
+- **直连 TTL 刷新**：`sweep` 与 `handleConnections` 对直连条目按 `DirectCacheTTL` 触发后台重探测；`switchMetric` 跳过直连条目；`onConfigure` 关闭 `DirectFirst` 时立即撤销直连映射并重写 `rs-direct.json`，修改 `DirectCacheTTL` 时重算已有直连条目的有效期。
+- **状态保存/迁移**：`mode`、`directEvidence` 随 `state.json` 保存；`applyLoadedState`/`migrateEntry`/`pruneLoadedEvidence` 规范化并清理直连证据；超预算裁剪时同时清空 `mode` 与 `directEvidence`。
+- **规则指纹保护**：直连条目与代理条目一样受 `routeHash`/`scopeInvalid` 保护；路由规则变化后下一次内核启动撤销直连映射。
+
+### 配置
+
+- 新增 `DirectFirst`（默认 `true`）与 `DirectCacheTTL`（默认 `"1440"` 分钟，范围 1–43200）。
+- 修改 `DirectFirst`/`DirectCacheTTL` 中涉及注入的部分需要重启内核；关闭 `DirectFirst` 时运行中会立即清空直连规则集。
+
+### 验证
+
+- `tests/availability.test.mjs` 扩展到 42 项，全部通过：新增 `probeDirect` 状态判定、`computeJob` 直连成功跳过代理探测并写 `rs-direct.json`、`computeJob` 直连失败回退代理优化、`validateCachedEntries` 直连证据/宽限校验、`prepareInjection` 直连用户名/测速路由/规则集/路由顺序、`reconstructRuntimeFromConfig` 恢复直连状态、`coreConfigHasInjection` 对直连用户名/auth 路由/直连规则集的完整性校验。原有 35 项继续通过（harness 默认 `DirectFirst=false`）。
+- `node --check` 通过。
+- 真实客户端安装与站点验证待进行；建议先在 `DirectFirst=true` 下观察直连探测对国内站点的命中率与误判情况。
+
 ## v2.2.0（2026-12-03）
 
 ### 新增

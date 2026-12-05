@@ -1,8 +1,13 @@
 /**
- * 域名最优节点（Domain Best Node）v2.2.0
+ * 域名最优节点（Domain Best Node）v2.4.2
  *
- * 目标：为每个访问域名挑选「对该站点真实可用且最快」的境外出站节点。
+ * 目标：为每个访问域名挑选「对该站点真实可用且最快」的出站。
  * 可用性优先（availability-first）：延迟低、带宽高但对本站点返回 403 的节点不是最优。
+ * 直连优先（v2.3.0）：先探测域名能否从本机直连，能直连就不走代理并延长缓存周期；
+ * 不能直连时才进入原有代理节点可用性/质量优化。
+ * 实际体验反馈（v2.4.0）：Chrome 扩展等浏览器客户端把页面真实 TTFB/加载耗时
+ * 上报到插件本地 HTTP 服务；直连实际体验慢会自动暂停直连并转代理，
+ * 浏览器菜单也可强制当前域名直连/代理/恢复自动。
  *
  * 工作原理：
  *  1. 通过 Clash API 的 /connections 观察新连接，读取 rule / chains / metadata.host，
@@ -16,6 +21,10 @@
  *     2xx 对照时才升级为 blocked。
  *  4. 可行集 F = 新鲜 ok 且未被 blocked≥中 排除的候选。延迟/吞吐只在 F 内排序；
  *     F 为空时不固定、不按延迟猜测、撤销无新鲜 ok 证据的旧映射，回退原路由。
+ *  4.5 直连优先（v2.3.0）：在代理节点探测前，先用测速入口的直连用户名探测
+ *     https://<域名>/；收到任意 HTTP 响应（407 代理认证除外）即认为可直连，
+ *     写入直连规则集 rulesets/rs-direct.json 并按 DirectCacheTTL 缓存。
+ *     直连探测失败才进入代理节点优化，避免为国内可直连域名做几十次节点探测。
  *  5. 首次连接加速（v2.2.0）：
  *       - 临时映射：可用性证据过期但仍在 ProvisionalTTL 宽限内时，继续沿用上次
  *         选中的节点（provisional），期间后台重算，完成后再切换或撤销。
@@ -35,8 +44,20 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.2.0'
+const DAO_PLUGIN_VERSION = 'v2.4.2'
 const DAO_STATS_VERSION = 2
+// 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
+const DAO_DIRECT_OUTBOUND = 'direct'
+// 测速入口里给直连探测保留的用户名后缀：<prefix>ud
+const DAO_DIRECT_USER_SUFFIX = 'ud'
+// 直连规则集文件名：rs-direct.json（与数字槽位 rs-<n>.json 区分）
+const DAO_DIRECT_RULESET_FILE = 'rs-direct.json'
+const DAO_DIRECT_RULESET_SUFFIX = '-rs-direct'
+// 实际体验上报：Chrome 扩展等浏览器客户端 → 插件本地 HTTP 服务（127.0.0.1）
+const DAO_EXPERIENCE_TOKEN = 'dao-experience-v1'
+const DAO_EXPERIENCE_DEFAULT_PORT = 20125
+const DAO_EXPERIENCE_PORT_TRIES = 10
+const DAO_EXPERIENCE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24
@@ -69,6 +90,7 @@ const DAO_BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 const DAO_METRIC_TEXT = { Latency: '延迟', Quality: '下载质量', Balanced: '综合评分' }
+const DAO_ROUTE_MODE_TEXT = { proxy: '代理节点', direct: '直连' }
 const DAO_ENTRY_STATUS_TEXT = {
   active: '缓存有效',
   provisional: '临时沿用上次节点',
@@ -159,6 +181,10 @@ export default (Plugin) => {
     nodeHealth: {},
     // 节点传输统计：tag -> { fails, lastFailAt, okAt, openUntil, ... }
     nodeStats: {},
+    // 实际体验上报：domain -> { at, ttfbMs, loadMs, route, blockDirectUntil, ... }
+    experience: {},
+    // 浏览器菜单手动覆盖：domain -> 'direct' | 'proxy'（auto = 不存在）
+    overrides: {},
     // 可用性证据/迁移版本
     statsVersion: 0,
   })
@@ -190,6 +216,23 @@ export default (Plugin) => {
     fallbackWriteDirty: new Set(),
     // 当前内核配置里是否真的注入了 fb 规则；热重载到旧内核时为 false，禁止写先行文件
     fallbackInjected: false,
+
+    // 直连优先：一个直连规则集 rs-direct.json + 测速入口里的直连用户名
+    directDomains: [],
+    lastDirectWritten: '',
+    directWriteTimer: 0,
+    directWriteDirty: false,
+    directInjected: false,
+    directUser: '',
+    directUserAvailable: false,
+
+    // 实际体验上报本地服务（Chrome 扩展）
+    experienceServerId: '',
+    experiencePort: 0,
+    experienceStarting: false,
+    experienceTimer: 0,
+    // 映射切换后关闭旧连接的定时器：domain -> timer
+    closeTimers: new Map(),
 
     injected: false,
     injectedAt: 0,
@@ -250,6 +293,15 @@ export default (Plugin) => {
       autoStartup: Plugin.AutoStartup === true,
       metric,
       ttlMs: toNumber(Plugin.CacheTTL, 60, 1, 1440) * 60 * 1000,
+      // 直连优先：先探测域名能否从本机直连；默认开启（旧安装由元数据补齐）
+      directFirst: !(Plugin.DirectFirst === false || Plugin.DirectFirst === 'false'),
+      // 直连判定的缓存周期；直连通常比代理稳定，默认 24 小时
+      directTtlMs: toNumber(Plugin.DirectCacheTTL, 1440, 1, 43200) * 60 * 1000,
+      // 实际体验上报（浏览器扩展）：本地 HTTP 服务与慢体验阈值
+      experienceEnabled: !(Plugin.ExperienceEnabled === false || Plugin.ExperienceEnabled === 'false'),
+      experiencePort: toNumber(Plugin.ExperiencePort, DAO_EXPERIENCE_DEFAULT_PORT, 1024, 65535),
+      experienceSlowMs: toNumber(Plugin.ExperienceSlowMs, 800, 100, 15000),
+      experienceBlockMs: toNumber(Plugin.ExperienceBlockMinutes, 360, 1, 10080) * 60 * 1000,
       // 可用性证据过期后，最多沿用上次选中节点多久（0 = 关闭临时映射）
       provisionalTtlMs: toNumber(Plugin.ProvisionalTTL, 1440, 0, 10080) * 60 * 1000,
       // 未算出结果时是否先路由到规则目标闭包里的 urltest 子组；旧安装缺省开启
@@ -487,6 +539,82 @@ export default (Plugin) => {
     }
   }
 
+  /** 只断开某个域名的现有连接，让新映射对下一次连接立即生效 */
+  const closeConnectionsForDomain = async (domain) => {
+    if (!runtime.coreRunning || !runtime.injected || !domain) return 0
+    try {
+      const api = getClashApi()
+      if (!api) return 0
+      const res = await apiFetch('/connections')
+      if (!res.ok) return 0
+      const data = await res.json().catch(() => ({}))
+      const list = Array.isArray(data?.connections) ? data.connections : []
+      let closed = 0
+      for (const conn of list) {
+        if (normalizeHost(conn?.metadata?.host) !== domain) continue
+        const id = conn?.id
+        if (!id) continue
+        const deleted = await apiFetch(`/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(
+          () => null,
+        )
+        if (deleted && deleted.ok) closed++
+      }
+      if (closed) log('info', `已断开 ${domain} 的 ${closed} 条旧连接，等待客户端按新映射重连`)
+      return closed
+    } catch (error) {
+      log('debug', `断开 ${domain} 旧连接失败：${error?.message || error}`)
+      return 0
+    }
+  }
+
+  const clearCloseTimers = () => {
+    for (const timer of runtime.closeTimers.values()) clearTimeout(timer)
+    runtime.closeTimers.clear()
+  }
+
+  const closeDomainConnectionsSoon = (domain, delay = 700) => {
+    if (!runtime.coreRunning || !runtime.injected || !domain) return
+    const existing = runtime.closeTimers.get(domain)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      runtime.closeTimers.delete(domain)
+      closeConnectionsForDomain(domain).catch(() => {})
+    }, delay)
+    runtime.closeTimers.set(domain, timer)
+  }
+
+  /** 读取 Clash API 当前连接的真实链路：host -> { route, chain, rule, start } */
+  const getConnectionRoutes = async () => {
+    if (!runtime.coreRunning || !runtime.injected) return {}
+    try {
+      const api = getClashApi()
+      if (!api) return {}
+      const res = await apiFetch('/connections')
+      if (!res.ok) return {}
+      const data = await res.json().catch(() => ({}))
+      const list = Array.isArray(data?.connections) ? data.connections : []
+      const map = {}
+      for (const conn of list) {
+        const host = normalizeHost(conn?.metadata?.host)
+        if (!host) continue
+        const leaf = String(conn?.chains?.[0] || '')
+        if (!leaf) continue
+        const start = String(conn?.start || '')
+        const prev = map[host]
+        if (prev && prev.start > start) continue
+        map[host] = {
+          route: leaf === 'direct' ? 'direct' : 'proxy',
+          chain: leaf,
+          rule: String(conn?.rule || ''),
+          start,
+        }
+      }
+      return map
+    } catch {
+      return {}
+    }
+  }
+
   const delayTest = async (node, url, timeoutMs) => {
     const api = getClashApi()
     if (!api) return { ok: false, error: '无 Clash API' }
@@ -539,6 +667,13 @@ export default (Plugin) => {
     runtime.saving = true
     try {
       await Plugins.MakeDir(BASE_DIR).catch(() => {})
+      const expNow = Date.now()
+      const experience = {}
+      for (const [domain, item] of Object.entries(state.experience || {})) {
+        if (!item || typeof item !== 'object') continue
+        if (expNow - (Number(item.at) || 0) > DAO_EXPERIENCE_MAX_AGE_MS) continue
+        experience[domain] = item
+      }
       const payload = {
         version: 2,
         statsVersion: state.statsVersion,
@@ -546,6 +681,8 @@ export default (Plugin) => {
         paused: !!state.paused,
         routeHash: state.routeHash,
         domains: state.domains,
+        experience,
+        overrides: state.overrides,
         logs: state.logs,
         archived: state.archived,
         nodeHealth: state.nodeHealth,
@@ -557,6 +694,7 @@ export default (Plugin) => {
         const trimmed = JSON.parse(text)
         trimmed.logs = []
         trimmed.archived = []
+        trimmed.experience = {}
         text = JSON.stringify(trimmed)
         if (text.length > DAO_MAX_STATE_BYTES) {
           const entries = Object.values(trimmed.domains || {}).sort(
@@ -570,6 +708,8 @@ export default (Plugin) => {
             entry.feasible = []
             if (entry.chosen) entry.lastChosen = entry.chosen
             entry.chosen = null
+            entry.mode = 'proxy'
+            entry.directEvidence = null
             entry.verification = null
             entry.provisionalUntil = 0
             entry.provisionalAt = 0
@@ -607,6 +747,9 @@ export default (Plugin) => {
       candidates: Array.isArray(raw.candidates) ? raw.candidates.slice(0, 200) : [],
       results: Array.isArray(raw.results) ? raw.results.slice(0, DAO_MAX_RESULTS) : [],
       chosen: raw.chosen || null,
+      mode: raw.mode === 'direct' || raw.chosen === DAO_DIRECT_OUTBOUND ? 'direct' : 'proxy',
+      directEvidence:
+        raw.directEvidence && typeof raw.directEvidence === 'object' ? raw.directEvidence : null,
       score: Number(raw.score) || null,
       fingerprint: raw.fingerprint || '',
       appliedAt: null,
@@ -763,6 +906,7 @@ export default (Plugin) => {
     }
     for (const entry of Object.values(state.domains)) {
       if (!entry || typeof entry !== 'object') continue
+      if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) continue
       if (!entry.chosen && entry.status !== 'active' && !Array.isArray(entry.results)) continue
       const result = migrateEntryAvailability(entry, now)
       if (result.kept) kept++
@@ -787,6 +931,17 @@ export default (Plugin) => {
     const ttl = readConfig().provisionalTtlMs
     let removed = 0
     for (const entry of Object.values(state.domains)) {
+      if (!entry) continue
+      if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+        const evidence = entry.directEvidence
+        if (!evidence) continue
+        const expiresAt = Number(evidence.expiresAt) || 0
+        if (expiresAt <= now && !(ttl > 0 && expiresAt + ttl > now)) {
+          entry.directEvidence = null
+          removed++
+        }
+        continue
+      }
       const map = entry?.nodeAvailability
       if (!map || typeof map !== 'object') continue
       const provisionalNode =
@@ -837,6 +992,12 @@ export default (Plugin) => {
         entry.verification = entry.verification && typeof entry.verification === 'object' ? entry.verification : null
         entry.availability = entry.availability && typeof entry.availability === 'object' ? entry.availability : null
         entry.lastChosen = entry.lastChosen || null
+        entry.mode = entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND ? 'direct' : 'proxy'
+        entry.directEvidence =
+          entry.mode === 'direct' && entry.directEvidence && typeof entry.directEvidence === 'object'
+            ? entry.directEvidence
+            : null
+        if (entry.mode === 'direct') entry.chosen = DAO_DIRECT_OUTBOUND
         entry.unavailableReason = entry.unavailableReason || ''
         entry.provisionalUntil = Number(entry.provisionalUntil) || 0
         entry.provisionalAt = Number(entry.provisionalAt) || 0
@@ -862,6 +1023,20 @@ export default (Plugin) => {
         log('info', `已迁移 ${Object.keys(domains).length} 条旧版缓存，将在下次访问时重新计算`)
       }
       state.statsVersion = DAO_STATS_VERSION
+    }
+    const expNow = Date.now()
+    const experience = {}
+    const rawExperience = raw.experience && typeof raw.experience === 'object' ? raw.experience : {}
+    for (const [domain, item] of Object.entries(rawExperience)) {
+      if (!item || typeof item !== 'object') continue
+      if (expNow - (Number(item.at) || 0) > DAO_EXPERIENCE_MAX_AGE_MS) continue
+      experience[domain] = item
+    }
+    state.experience = experience
+    state.overrides = {}
+    const rawOverrides = raw.overrides && typeof raw.overrides === 'object' ? raw.overrides : {}
+    for (const [domain, mode] of Object.entries(rawOverrides)) {
+      if (mode === 'direct' || mode === 'proxy') state.overrides[domain] = mode
     }
     if (Array.isArray(raw.logs)) state.logs.splice(0, state.logs.length, ...raw.logs.slice(0, 2000))
     if (Array.isArray(raw.archived)) state.archived.splice(0, state.archived.length, ...raw.archived.slice(0, 300))
@@ -916,6 +1091,8 @@ export default (Plugin) => {
         const entry = state.domains[domain]
         if (!entry || !entry.chosen) return false
         if (entry.scopeInvalid) return false
+        // 直连条目只进 rs-direct.json，绝不写进节点规则集
+        if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) return false
         if (entry.status !== 'active' && entry.status !== 'pending' && entry.status !== 'provisional') {
           return false
         }
@@ -1028,6 +1205,85 @@ export default (Plugin) => {
       runtime.fallbackWriteDirty.clear()
       await writeFallbackFiles(pending, false)
     }, 300)
+  }
+
+  // ---------------------------------------------------------------------------
+  // 直连映射（v2.3.0）
+  // ---------------------------------------------------------------------------
+
+  const directFilePath = () => `${RULESET_DIR}/${DAO_DIRECT_RULESET_FILE}`
+
+  /** 直连规则集只写「直连探测通过且仍有效」的域名；失效条目不会继续劫持路由 */
+  const buildDirectContent = () => {
+    const domains = [...new Set(runtime.directDomains)]
+      .filter((domain) => {
+        const entry = state.domains[domain]
+        if (!entry || entry.scopeInvalid) return false
+        if (entry.mode !== 'direct' && entry.chosen !== DAO_DIRECT_OUTBOUND) return false
+        if (state.overrides[domain] === 'proxy') return false
+        if (Number(state.experience[domain]?.blockDirectUntil) > Date.now()) return false
+        if (entry.status !== 'active' && entry.status !== 'pending' && entry.status !== 'provisional') {
+          return false
+        }
+        return true
+      })
+      .sort()
+    return JSON.stringify({ version: 1, rules: domains.length ? [{ domain: domains }] : [] })
+  }
+
+  const writeDirectFile = async (force) => {
+    const content = buildDirectContent()
+    if (!force && runtime.lastDirectWritten === content) return true
+    const path = directFilePath()
+    const tmp = `${path}.tmp`
+    try {
+      await Plugins.WriteFile(tmp, content)
+      await Plugins.MoveFile(tmp, path)
+      runtime.lastDirectWritten = content
+      return true
+    } catch (error) {
+      try {
+        await Plugins.WriteFile(path, content)
+        runtime.lastDirectWritten = content
+        return true
+      } catch (inner) {
+        log(
+          'warn',
+          `写入直连规则集 ${DAO_DIRECT_RULESET_FILE} 失败：${inner?.message || inner || error?.message || error}`,
+        )
+        return false
+      }
+    }
+  }
+
+  const scheduleDirectWrite = () => {
+    if (runtime.disposed || !runtime.directInjected) return
+    runtime.directWriteDirty = true
+    if (runtime.directWriteTimer) return
+    runtime.directWriteTimer = setTimeout(async () => {
+      runtime.directWriteTimer = 0
+      if (!runtime.directWriteDirty) return
+      runtime.directWriteDirty = false
+      await writeDirectFile(false)
+    }, 300)
+  }
+
+  /** 把域名从所有节点/先行规则集移到直连规则集 */
+  const applyDirectMapping = (domain) => {
+    clearFallbackFor(domain)
+    const touched = new Set()
+    for (const key of Object.keys(runtime.slotDomains)) {
+      const list = runtime.slotDomains[key]
+      const index = list.indexOf(domain)
+      if (index !== -1) {
+        list.splice(index, 1)
+        touched.add(Number(key))
+      }
+    }
+    if (!runtime.directDomains.includes(domain)) runtime.directDomains.push(domain)
+    if (touched.size) scheduleRuleSetWrite([...touched])
+    scheduleDirectWrite()
+    return true
   }
 
   /** 从所有先行规则集中移除域名（全局互斥），返回是否发生变化 */
@@ -1201,6 +1457,7 @@ export default (Plugin) => {
   }
 
   const applyMapping = (domain, node) => {
+    if (node === DAO_DIRECT_OUTBOUND) return applyDirectMapping(domain)
     const slot = runtime.slots[node]
     if (slot === undefined) return false
     clearFallbackFor(domain)
@@ -1231,11 +1488,17 @@ export default (Plugin) => {
       }
     }
     if (touched.length) scheduleRuleSetWrite(touched)
+    const directIndex = runtime.directDomains.indexOf(domain)
+    if (directIndex !== -1) {
+      runtime.directDomains.splice(directIndex, 1)
+      scheduleDirectWrite()
+    }
   }
 
   const rebuildMappings = () => {
     const slots = Object.keys(runtime.slotNodes).map(Number)
     for (const slot of slots) runtime.slotDomains[slot] = []
+    runtime.directDomains = []
     if (!state.paused) {
       const now = Date.now()
       const provisionalTtl = readConfig().provisionalTtlMs
@@ -1243,6 +1506,11 @@ export default (Plugin) => {
         if (!entry || !entry.chosen) continue
         if (entry.scopeInvalid) continue
         if (entry.status !== 'active' && entry.status !== 'provisional' && entry.status !== 'pending') continue
+        // 直连条目只需要直连规则集；运行内核没有直连规则时先不写，等下次注入恢复
+        if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+          if (runtime.directInjected) runtime.directDomains.push(domain)
+          continue
+        }
         // 停止后重新启动时，宽限已过的临时映射不再写回，等首次连接触发重算/先行
         if (
           entry.status === 'provisional' &&
@@ -1256,6 +1524,7 @@ export default (Plugin) => {
       }
     }
     if (slots.length) scheduleRuleSetWrite(slots)
+    if (runtime.directInjected) scheduleDirectWrite()
     rebuildFallbackMappings({})
     const fbSlots = Object.keys(runtime.fallbackDomains).map(Number)
     if (fbSlots.length && !state.paused && runtime.fallbackInjected) scheduleFallbackWrite(fbSlots)
@@ -1264,6 +1533,7 @@ export default (Plugin) => {
   const clearMappings = async (reason) => {
     const slots = Object.keys(runtime.slotNodes).map(Number)
     for (const slot of slots) runtime.slotDomains[slot] = []
+    runtime.directDomains = []
     for (const entry of Object.values(state.domains)) {
       if (entry && entry.chosen) {
         entry.appliedAt = null
@@ -1273,6 +1543,7 @@ export default (Plugin) => {
     if (slots.length) {
       await writeRuleSetFiles(slots, true)
     }
+    if (runtime.directInjected) await writeDirectFile(true)
     await clearFallbackAll()
     if (reason) log('info', `已清空域名映射：${reason}`)
   }
@@ -1363,14 +1634,27 @@ export default (Plugin) => {
     return `http://${encodeURIComponent(username)}:${encodeURIComponent(runtime.authPass)}@127.0.0.1:${runtime.testPort}`
   }
 
+  /** 直连探测专用用户名：<prefix>ud，测试路由把它固定到内置 direct 出站 */
+  const directTestUser = () => `${runtime.prefix}${DAO_DIRECT_USER_SUFFIX}`
+
+  const proxyUrlForDirect = () => {
+    const username = directTestUser()
+    if (!runtime.requireAuth) return `http://127.0.0.1:${runtime.testPort}`
+    return `http://${encodeURIComponent(username)}:${encodeURIComponent(runtime.authPass)}@127.0.0.1:${runtime.testPort}`
+  }
+
   /**
    * Range 请求被主动取消时状态码会丢失。若已收到部分响应体，补一次无 body 的 HEAD
    * 取状态码（HEAD 不下载正文，通常很快），避免忽略 Range 的站点全部被判 ambiguous。
    */
-  const headStatusOnce = async (node, testUrl) => {
+  const headStatusOnce = async (node, testUrl, direct = false) => {
     if (typeof Plugins.HttpHead !== 'function') return null
     const slot = runtime.slots[node]
-    if (slot === undefined || !runtime.testPort) return null
+    if (direct) {
+      if (!runtime.testPort || !runtime.directUserAvailable) return null
+    } else if (slot === undefined || !runtime.testPort) {
+      return null
+    }
     const cancelId = `dao-head-${Plugins.sampleID()}`
     runtime.cancelIds.add(cancelId)
     try {
@@ -1382,7 +1666,7 @@ export default (Plugin) => {
           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
           'Cache-Control': 'no-cache',
         },
-        { Proxy: proxyUrlForSlot(slot), Redirect: true, Timeout: 5, CancelId: cancelId },
+        { Proxy: direct ? proxyUrlForDirect() : proxyUrlForSlot(slot), Redirect: true, Timeout: 5, CancelId: cancelId },
       )
       const status = Number(res?.status) || 0
       return status > 0 ? { status } : null
@@ -1397,14 +1681,18 @@ export default (Plugin) => {
    * 通过测速入口下载一次。返回 status / 字节数 / TTFB / 吞吐。
    * 只有 200/206 且数据量足够才算成功；204 用于健康探测。
    */
-  const downloadOnce = async ({ node, testUrl, settings, sampleMs, maxKB, rangeKB, expect204 }) => {
+  const downloadOnce = async ({ node, direct = false, testUrl, settings, sampleMs, maxKB, rangeKB, expect204 }) => {
     const slot = runtime.slots[node]
-    if (slot === undefined || !runtime.testPort) {
+    if (direct) {
+      if (!runtime.testPort || !runtime.directUserAvailable) {
+        return { ok: false, error: '直连测速入口未就绪', status: 0, bytes: 0 }
+      }
+    } else if (slot === undefined || !runtime.testPort) {
       return { ok: false, error: '测速入口未就绪', status: 0, bytes: 0 }
     }
     const cancelId = `dao-${Plugins.sampleID()}`
     runtime.cancelIds.add(cancelId)
-    const path = `${CACHE_DIR}/q-${slot}-${cancelId}.bin`
+    const path = `${CACHE_DIR}/q-${direct ? 'direct' : slot}-${cancelId}.bin`
     const capBytes = Math.max(16, maxKB) * 1024
     const rangeBytes = Math.max(1, Number(rangeKB) || maxKB) * 1024
     const started = Date.now()
@@ -1462,7 +1750,7 @@ export default (Plugin) => {
             }
           },
           {
-            Proxy: proxyUrlForSlot(slot),
+            Proxy: direct ? proxyUrlForDirect() : proxyUrlForSlot(slot),
             Redirect: true,
             Timeout: Math.ceil(sampleMs / 1000) + 10,
             CancelId: cancelId,
@@ -1506,6 +1794,63 @@ export default (Plugin) => {
       cancelled,
       hardTimeout: hardTimedOut,
       error: availabilityOk && !sampleOk ? '数据量不足' : errorText || (status ? `HTTP ${status}` : ''),
+    }
+  }
+
+  /**
+   * 直连探测：通过测速入口的直连用户名访问 https://<域名>/。
+   * 判定口径（v2.3.0）：收到任意 HTTP 状态码即视为可直连（含 401/403/5xx），
+   * 只有 407（代理认证失败）和没有状态码的网络错误/超时才算失败。
+   * GFW 拦截通常表现为连接重置/超时，而不是 4xx。
+   */
+  const probeDirect = async (testUrl, settings) => {
+    let result
+    try {
+      result = await downloadOnce({
+        direct: true,
+        testUrl,
+        settings,
+        sampleMs: DAO_PROBE_SAMPLE_MS,
+        maxKB: DAO_PROBE_MAX_KB,
+        rangeKB: DAO_PROBE_RANGE_KB,
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        status: 0,
+        bytes: 0,
+        ttfbMs: null,
+        cancelled: '',
+        hardTimeout: false,
+        error: String(error?.message || error),
+        reason: 'direct_probe_failed',
+        at: Date.now(),
+      }
+    }
+    if (
+      result.status === 0 &&
+      result.cancelled &&
+      result.cancelled !== 'hard-timeout' &&
+      Number(result.bytes) > 0
+    ) {
+      const head = await headStatusOnce('direct', testUrl, true)
+      if (head) {
+        result.status = head.status
+        result.headFallback = true
+        result.error = ''
+      }
+    }
+    const status = Number(result.status) || 0
+    const ok = status > 0 && status !== 407
+    return {
+      ...result,
+      ok,
+      at: Date.now(),
+      reason: ok
+        ? `direct_http_${status}`
+        : status === 407
+          ? 'direct_auth_missing'
+          : 'direct_probe_failed',
     }
   }
 
@@ -2291,6 +2636,484 @@ export default (Plugin) => {
     entry.retryAt = Date.now() + retryDelayFor(count)
   }
 
+  /** 直连探测成功：写直连证据与规则集，跳过全部代理节点测速 */
+  const applyDirectResult = (domain, entry, probe, settings, testUrl) => {
+    const at = Number(probe.at) || Date.now()
+    const evidence = {
+      class: 'ok',
+      confidence: 'medium',
+      source: 'direct_probe',
+      status: Number(probe.status) || 0,
+      reason: probe.reason || 'direct_http_ok',
+      at,
+      expiresAt: at + settings.directTtlMs,
+      ttfbMs: Number.isFinite(Number(probe.ttfbMs)) ? Number(probe.ttfbMs) : null,
+      bytes: Number(probe.bytes) || 0,
+      url: testUrl,
+    }
+    entry.mode = 'direct'
+    entry.chosen = DAO_DIRECT_OUTBOUND
+    entry.lastChosen = DAO_DIRECT_OUTBOUND
+    entry.directEvidence = evidence
+    entry.verification = evidence
+    entry.status = 'active'
+    entry.expiresAt = evidence.expiresAt
+    entry.provisionalUntil = 0
+    entry.provisionalAt = 0
+    entry.retryAt = 0
+    entry.retryCount = 0
+    entry.failCount = 0
+    entry.unavailableReason = ''
+    entry.directProbeFailedAt = 0
+    entry.directProbeStatus = 0
+    entry.directProbeReason = ''
+    entry.score = null
+    entry.results = []
+    entry.feasible = []
+    entry.nodeAvailability = {}
+    entry.availability = null
+    entry.candidates = []
+    entry.reason = `直连可用（HTTP ${evidence.status}）`
+    entry.refreshing = false
+    entry.appliedAt = entry.appliedAt || at
+    entry.observedNode = DAO_DIRECT_OUTBOUND
+    applyDirectMapping(domain)
+    // 直连探测成功后才关闭旧代理连接：新连接会走已验证的直连
+    closeDomainConnectionsSoon(domain)
+    evictDomains()
+    log(
+      'info',
+      `直连完成 ${domain} → direct（HTTP ${evidence.status}${evidence.ttfbMs ? `，TTFB ${Math.round(evidence.ttfbMs)}ms` : ''}；缓存 ${Math.round(settings.directTtlMs / 60000)} 分钟）`,
+    )
+    scheduleSave()
+  }
+
+  /** 直连不可用/功能关闭时，撤销直连映射并让 computeJob 继续代理优化 */
+  const demoteDirectEntry = (domain, entry) => {
+    entry.mode = 'proxy'
+    entry.directEvidence = null
+    entry.chosen = null
+    if (entry.lastChosen === DAO_DIRECT_OUTBOUND) entry.lastChosen = null
+    entry.verification = null
+    entry.provisionalUntil = 0
+    entry.provisionalAt = 0
+    entry.expiresAt = 0
+    entry.status = 'pending'
+    entry.appliedAt = null
+    entry.observedNode = null
+    removeMapping(domain)
+    clearFallbackFor(domain)
+    // 直连 → 代理：关闭该域名旧直连连接，让新连接立即走代理/原路由
+    closeDomainConnectionsSoon(domain)
+  }
+
+  // ---------------------------------------------------------------------------
+  // 实际体验上报（v2.4.0）：Chrome 扩展等浏览器客户端 → 插件本地 HTTP 服务
+  // ---------------------------------------------------------------------------
+
+  const manualDirectEvidence = (now, settings) => ({
+    class: 'ok',
+    confidence: 'high',
+    source: 'manual_override',
+    status: 0,
+    reason: 'manual_override',
+    at: now,
+    expiresAt: now + settings.directTtlMs,
+  })
+
+  /** 浏览器菜单强制直连：不依赖探测，直接写直连规则集（用户已确认） */
+  const applyManualDirect = (domain, settings) => {
+    const now = Date.now()
+    let entry = state.domains[domain]
+    const recentProbeFailure =
+      entry &&
+      Number(entry.directProbeFailedAt) > 0 &&
+      now - Number(entry.directProbeFailedAt) < 30 * 60 * 1000
+    if (!entry || typeof entry !== 'object') {
+      entry = {
+        domain,
+        createdAt: now,
+        hits: 0,
+        scope: {},
+        candidates: [],
+        results: [],
+        feasible: [],
+        nodeAvailability: {},
+        availability: null,
+      }
+    }
+    entry.domain = domain
+    entry.mode = 'direct'
+    entry.chosen = DAO_DIRECT_OUTBOUND
+    entry.lastChosen = DAO_DIRECT_OUTBOUND
+    entry.status = 'active'
+    entry.directEvidence = manualDirectEvidence(now, settings)
+    entry.verification = entry.directEvidence
+    entry.expiresAt = entry.directEvidence.expiresAt
+    entry.provisionalUntil = 0
+    entry.provisionalAt = 0
+    entry.retryAt = 0
+    entry.retryCount = 0
+    entry.failCount = 0
+    entry.unavailableReason = ''
+    entry.reason = recentProbeFailure
+      ? '手动直连（最近直连探测失败，旧连接不会被自动关闭；新连接可能打不开）'
+      : '手动直连（浏览器菜单）'
+    entry.refreshing = false
+    entry.appliedAt = entry.appliedAt || now
+    entry.observedNode = DAO_DIRECT_OUTBOUND
+    entry.metric = settings.metric
+    state.domains[domain] = entry
+    if (state.experience[domain]) state.experience[domain].blockDirectUntil = 0
+    applyDirectMapping(domain)
+    scheduleSave()
+    log('info', `手动直连 ${domain}（浏览器菜单）`)
+    return entry
+  }
+
+  const experienceStateFor = (domain) => {
+    const entry = state.domains[domain]
+    const exp = state.experience[domain] || null
+    return {
+      ok: true,
+      plugin: 'domain-best-node',
+      version: DAO_PLUGIN_VERSION,
+      domain,
+      mode:
+        entry?.mode === 'direct' || entry?.chosen === DAO_DIRECT_OUTBOUND
+          ? 'direct'
+          : entry?.chosen
+            ? 'proxy'
+            : 'none',
+      chosen: entry?.chosen || null,
+      override: state.overrides[domain] || 'auto',
+      blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
+      experience: exp,
+      actualRoute: exp?.actualRoute || '',
+      warning:
+        entry?.directProbeFailedAt && Date.now() - Number(entry.directProbeFailedAt) < 30 * 60 * 1000
+          ? '最近直连探测失败，旧代理连接不会被自动关闭；新连接可能打不开'
+          : '',
+    }
+  }
+
+  /** 实际体验上报：直连慢 → 暂停直连并转代理；代理慢 → 重新挑节点 */
+  const handleExperienceReport = async (payload) => {
+    try {
+      const settings = readConfig()
+      if (!settings.experienceEnabled) return { ok: false, error: 'disabled' }
+      const domain = normalizeHost(String(payload?.domain || ''))
+      if (!domain || isIgnorableHost(domain)) return { ok: false, error: 'invalid-domain' }
+      const connectionRoutes = await getConnectionRoutes()
+      const now = Date.now()
+      const ttfbMs = Number(payload?.nav?.ttfbMs ?? payload?.ttfbMs)
+      const loadMs = Number(payload?.nav?.loadMs ?? payload?.loadMs)
+      const dclMs = Number(payload?.nav?.dclMs ?? payload?.dclMs)
+      const transferSize = Number(payload?.nav?.transferSize ?? payload?.transferSize)
+      const resourceCount = Number(payload?.resources?.count ?? payload?.resourceCount)
+      const resourceBytes = Number(payload?.resources?.bytes ?? payload?.resourceBytes)
+      const resourceMaxMs = Number(payload?.resources?.maxMs ?? payload?.resourceMaxMs)
+      const exp =
+        state.experience[domain] && typeof state.experience[domain] === 'object'
+          ? state.experience[domain]
+          : {}
+      const entry = state.domains[domain]
+      const stateRoute =
+        entry?.mode === 'direct' || entry?.chosen === DAO_DIRECT_OUTBOUND
+          ? 'direct'
+          : entry?.chosen
+            ? 'proxy'
+            : 'unknown'
+      // 优先使用 Clash API 里该域名最新连接的真实链路：旧连接可能仍走代理/旧节点
+      const routeInfo = connectionRoutes[domain]
+      const route = routeInfo?.route || stateRoute
+      exp.at = now
+      exp.route = route
+      exp.actualRoute = routeInfo?.route || ''
+      exp.actualChain = routeInfo?.chain || ''
+      exp.actualRule = routeInfo?.rule || ''
+      exp.ttfbMs = Number.isFinite(ttfbMs) && ttfbMs >= 0 ? Math.round(ttfbMs) : null
+      exp.loadMs = Number.isFinite(loadMs) && loadMs >= 0 ? Math.round(loadMs) : null
+      exp.dclMs = Number.isFinite(dclMs) && dclMs >= 0 ? Math.round(dclMs) : null
+      exp.transferSize = Number.isFinite(transferSize) && transferSize >= 0 ? transferSize : null
+      exp.resourceCount = Number.isFinite(resourceCount) && resourceCount >= 0 ? resourceCount : null
+      exp.resourceBytes = Number.isFinite(resourceBytes) && resourceBytes >= 0 ? resourceBytes : null
+      exp.resourceMaxMs =
+        Number.isFinite(resourceMaxMs) && resourceMaxMs >= 0 ? Math.round(resourceMaxMs) : null
+      exp.reportCount = (Number(exp.reportCount) || 0) + 1
+      exp.lastUrl = String(payload?.url || '').slice(0, 300)
+      const slow =
+        (Number.isFinite(ttfbMs) && ttfbMs >= settings.experienceSlowMs) ||
+        (Number.isFinite(loadMs) && loadMs >= settings.experienceSlowMs * 3)
+      let action = 'recorded'
+      if (route === 'direct' && slow && state.overrides[domain] !== 'direct') {
+        // 一次实际体验慢就转代理；用户仍可在浏览器菜单里强制直连
+        exp.blockDirectUntil = now + settings.experienceBlockMs
+        exp.slowCount = 0
+        if (entry && (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND)) {
+          demoteDirectEntry(domain, entry)
+          entry.status = 'pending'
+          entry.reason = `实际体验慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），已暂停直连并转代理`
+          entry.refreshing = true
+          if (entry.scope?.outbound) {
+            enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-slow' })
+          }
+          scheduleSave()
+          log(
+            'info',
+            `实际体验 ${domain} 直连过慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），已暂停直连并转代理`,
+          )
+          action = 'demoted'
+        } else {
+          log('info', `实际体验 ${domain} 直连过慢，已记录；下次计算转代理`)
+          action = 'blocked'
+        }
+      } else if (route === 'proxy' && slow && state.overrides[domain] !== 'direct') {
+        exp.proxySlowCount = (Number(exp.proxySlowCount) || 0) + 1
+        if (exp.proxySlowCount >= 2 && entry && !entry.refreshing && entry.scope?.outbound) {
+          exp.proxySlowCount = 0
+          entry.expiresAt = 0
+          entry.refreshing = true
+          enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-proxy-slow' })
+          log(
+            'info',
+            `实际体验 ${domain} 代理加载过慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），重新挑选节点`,
+          )
+          action = 'reprobe'
+        }
+      } else {
+        exp.slowCount = 0
+        exp.proxySlowCount = 0
+      }
+      state.experience[domain] = exp
+      // 页面资源的按域聚合：GitHub 这类主页面快、静态资源/API 慢的情况也要处理
+      let demotedHosts = 0
+      const hosts = Array.isArray(payload?.resources?.hosts) ? payload.resources.hosts.slice(0, 30) : []
+      for (const item of hosts) {
+        const host = normalizeHost(String(item?.host || ''))
+        if (!host || host === domain || isIgnorableHost(host)) continue
+        const maxTtfb = Number(item?.maxTtfbMs)
+        const maxMs = Number(item?.maxMs)
+        const count = Number(item?.count)
+        const bytes = Number(item?.bytes)
+        const hostEntry = state.domains[host]
+        const hostRouteInfo = connectionRoutes[host]
+        const hostRoute =
+          hostRouteInfo?.route ||
+          (hostEntry?.mode === 'direct' || hostEntry?.chosen === DAO_DIRECT_OUTBOUND
+            ? 'direct'
+            : hostEntry?.chosen
+              ? 'proxy'
+              : 'unknown')
+        const hostExp =
+          state.experience[host] && typeof state.experience[host] === 'object'
+            ? state.experience[host]
+            : {}
+        hostExp.at = now
+        hostExp.route = hostRoute
+        hostExp.actualRoute = hostRouteInfo?.route || ''
+        hostExp.actualChain = hostRouteInfo?.chain || ''
+        hostExp.actualRule = hostRouteInfo?.rule || ''
+        hostExp.resource = true
+        hostExp.ttfbMs = Number.isFinite(maxTtfb) && maxTtfb >= 0 ? Math.round(maxTtfb) : null
+        hostExp.loadMs = Number.isFinite(maxMs) && maxMs >= 0 ? Math.round(maxMs) : null
+        hostExp.resourceCount = Number.isFinite(count) && count >= 0 ? count : null
+        hostExp.resourceBytes = Number.isFinite(bytes) && bytes >= 0 ? bytes : null
+        const hostSlow =
+          (Number.isFinite(maxTtfb) && maxTtfb >= settings.experienceSlowMs) ||
+          (Number.isFinite(maxMs) && maxMs >= settings.experienceSlowMs * 3)
+        if (hostRoute === 'direct' && hostSlow && state.overrides[host] !== 'direct') {
+          hostExp.blockDirectUntil = now + settings.experienceBlockMs
+          if (hostEntry && (hostEntry.mode === 'direct' || hostEntry.chosen === DAO_DIRECT_OUTBOUND)) {
+            demoteDirectEntry(host, hostEntry)
+            hostEntry.status = 'pending'
+            hostEntry.reason = `实际资源体验慢（TTFB ${hostExp.ttfbMs ?? '-'}ms / 耗时 ${hostExp.loadMs ?? '-'}ms），已暂停直连并转代理`
+            hostEntry.refreshing = true
+            if (hostEntry.scope?.outbound) {
+              enqueue({ domain: host, scope: hostEntry.scope, force: true, reason: 'experience-resource-slow' })
+            }
+            demotedHosts++
+            log(
+              'info',
+              `实际体验 ${host} 直连资源过慢（TTFB ${hostExp.ttfbMs ?? '-'}ms / 耗时 ${hostExp.loadMs ?? '-'}ms），已暂停直连并转代理`,
+            )
+          }
+        }
+        state.experience[host] = hostExp
+      }
+      scheduleSave()
+      if (demotedHosts && action === 'recorded') action = 'demoted-resource'
+      return { ...experienceStateFor(domain), ok: true, action, demotedHosts }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) }
+    }
+  }
+
+  /** 浏览器菜单：auto / direct / proxy */
+  const setDomainOverride = (domain, mode) => {
+    const settings = readConfig()
+    const host = normalizeHost(String(domain || ''))
+    if (!host || isIgnorableHost(host)) return { ok: false, error: 'invalid-domain' }
+    const entry = state.domains[host]
+    if (mode === 'auto') {
+      delete state.overrides[host]
+      if (
+        entry &&
+        (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) &&
+        entry.directEvidence?.source === 'manual_override'
+      ) {
+        demoteDirectEntry(host, entry)
+        entry.status = 'stale'
+        entry.reason = '已恢复自动（等待重新计算）'
+        if (entry.scope?.outbound) {
+          enqueue({ domain: host, scope: entry.scope, force: true, reason: 'override-auto' })
+        }
+      }
+      scheduleSave()
+      log('info', `域名 ${host} 已恢复自动直连策略`)
+      return { ...experienceStateFor(host), ok: true }
+    }
+    if (mode !== 'direct' && mode !== 'proxy') return { ok: false, error: 'invalid-mode' }
+    state.overrides[host] = mode
+    if (mode === 'direct') {
+      applyManualDirect(host, settings)
+      return { ...experienceStateFor(host), ok: true }
+    }
+    // proxy
+    if (entry && (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND)) {
+      demoteDirectEntry(host, entry)
+      entry.status = 'pending'
+      entry.reason = '手动代理（浏览器菜单）'
+      entry.refreshing = true
+      if (entry.scope?.outbound) {
+        enqueue({ domain: host, scope: entry.scope, force: true, reason: 'override-proxy' })
+      }
+    } else if (entry) {
+      entry.expiresAt = 0
+      if (entry.scope?.outbound && !entry.refreshing) {
+        entry.refreshing = true
+        enqueue({ domain: host, scope: entry.scope, force: true, reason: 'override-proxy' })
+      }
+    }
+    scheduleSave()
+    log('info', `域名 ${host} 已设置强制代理（浏览器菜单）`)
+    return { ...experienceStateFor(host), ok: true }
+  }
+
+  const experienceCors = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'content-type,x-dao-token',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+  }
+
+  const experienceSend = (res, code, data) => {
+    try {
+      res.end(code, experienceCors, JSON.stringify(data))
+    } catch {}
+  }
+
+  const experienceRequestBody = async (req) => {
+    try {
+      const raw =
+        typeof Plugins.base64Decode === 'function'
+          ? await Plugins.base64Decode(String(req?.body || ''))
+          : String(req?.body || '')
+      return JSON.parse(String(raw || '{}'))
+    } catch {
+      return {}
+    }
+  }
+
+  const experienceRequestHandler = async (req, res) => {
+    try {
+      if (req?.method === 'OPTIONS') return res.end(204, experienceCors, '')
+      const token = req?.headers?.['x-dao-token'] || req?.headers?.['X-Dao-Token'] || ''
+      if (token !== DAO_EXPERIENCE_TOKEN) {
+        return experienceSend(res, 401, { ok: false, error: 'unauthorized' })
+      }
+      const url = new URL(String(req?.url || '/'), 'http://127.0.0.1')
+      const domain = normalizeHost(url.searchParams.get('domain') || '')
+      if (url.pathname === '/state' && req.method === 'GET') {
+        if (!domain) return experienceSend(res, 400, { ok: false, error: 'missing-domain' })
+        return experienceSend(res, 200, experienceStateFor(domain))
+      }
+      if (url.pathname === '/report' && req.method === 'POST') {
+        const body = await experienceRequestBody(req)
+        return experienceSend(res, 200, await handleExperienceReport(body))
+      }
+      if (url.pathname === '/override' && req.method === 'POST') {
+        const body = await experienceRequestBody(req)
+        return experienceSend(res, 200, setDomainOverride(body?.domain, body?.mode))
+      }
+      return experienceSend(res, 404, { ok: false, error: 'not-found' })
+    } catch (error) {
+      return experienceSend(res, 500, { ok: false, error: String(error?.message || error) })
+    }
+  }
+
+  const stopExperienceServer = async () => {
+    const id = runtime.experienceServerId
+    runtime.experienceServerId = ''
+    runtime.experiencePort = 0
+    if (!id) return
+    try {
+      await Plugins.StopServer(id)
+    } catch {}
+    log('info', '实际体验上报服务已停止')
+  }
+
+  const ensureExperienceServer = async () => {
+    const settings = readConfig()
+    if (!settings.experienceEnabled) {
+      await stopExperienceServer()
+      return false
+    }
+    if (runtime.experienceServerId && runtime.experiencePort) {
+      if (typeof Plugins.ListServer !== 'function') return true
+      try {
+        const list = await Plugins.ListServer()
+        if (!Array.isArray(list) || list.includes(runtime.experienceServerId)) return true
+      } catch {
+        return true
+      }
+      // GUI 可能因插件热重载/重启停掉了本地服务：清掉旧状态后重新启动
+      runtime.experienceServerId = ''
+      runtime.experiencePort = 0
+    }
+    if (runtime.experienceStarting) return false
+    runtime.experienceStarting = true
+    try {
+      const serverId = `${Plugin.id}-experience`
+      await Plugins.StopServer(serverId).catch(() => {})
+      const start = settings.experiencePort
+      for (let i = 0; i < DAO_EXPERIENCE_PORT_TRIES; i++) {
+        const port = start + i
+        if (port > 65535) break
+        if (!(await isPortFree(port))) continue
+        try {
+          await Plugins.StartServer(`127.0.0.1:${port}`, serverId, experienceRequestHandler)
+          runtime.experienceServerId = serverId
+          runtime.experiencePort = port
+          log('info', `实际体验上报服务已启动：127.0.0.1:${port}（Chrome 扩展用）`)
+          return true
+        } catch {}
+      }
+      log('warn', '实际体验上报服务启动失败：端口均被占用')
+      return false
+    } finally {
+      runtime.experienceStarting = false
+    }
+  }
+
+  const startExperienceWatchdog = () => {
+    if (runtime.experienceTimer) return
+    runtime.experienceTimer = setInterval(() => {
+      ensureExperienceServer().catch(() => {})
+    }, 60000)
+    if (typeof runtime.experienceTimer?.unref === 'function') runtime.experienceTimer.unref()
+  }
+
   const computeJob = async (job) => {
     const settings = readConfig()
     const epoch = runtime.metricEpoch
@@ -2344,6 +3167,8 @@ export default (Plugin) => {
         previous.verification = null
         previous.provisionalUntil = 0
         previous.expiresAt = 0
+        previous.mode = 'proxy'
+        previous.directEvidence = null
         previous.reason = DAO_SKIP_TEXT['group-missing']
         removeMapping(domain)
         clearFallbackFor(domain)
@@ -2362,6 +3187,8 @@ export default (Plugin) => {
         previous.verification = null
         previous.provisionalUntil = 0
         previous.expiresAt = 0
+        previous.mode = 'proxy'
+        previous.directEvidence = null
         previous.reason = DAO_SKIP_TEXT['no-candidates']
         removeMapping(domain)
         clearFallbackFor(domain)
@@ -2378,6 +3205,7 @@ export default (Plugin) => {
     const now = Date.now()
     let entry = previous && typeof previous === 'object' ? previous : { domain, createdAt: now, hits: 0 }
     entry.domain = domain
+    if (entry.mode !== 'direct' && entry.chosen !== DAO_DIRECT_OUTBOUND) entry.mode = 'proxy'
     entry.metric = settings.metric
     entry.scope = scope
     entry.fingerprint = fingerprint
@@ -2396,6 +3224,61 @@ export default (Plugin) => {
     const incumbent = previous?.chosen && runtime.slots[previous.chosen] !== undefined ? previous.chosen : null
     const testUrl = buildTestUrl(domain, scope.port)
     entry.testUrl = testUrl
+
+    // 实际体验/浏览器菜单的覆盖优先于探测策略：强制直连、强制代理或体验慢暂停直连
+    const directOverride = state.overrides[domain]
+    const blockDirectUntil = Number(state.experience[domain]?.blockDirectUntil) || 0
+    const directBlocked = blockDirectUntil > Date.now()
+    if (directOverride === 'direct') {
+      applyManualDirect(domain, settings)
+      return
+    }
+    // 直连优先（v2.3.0）：先探测本机直连，成功则跳过全部代理节点测速。
+    const directEntry = entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND
+    if (directOverride === 'proxy' || directBlocked) {
+      if (directEntry) {
+        demoteDirectEntry(domain, entry)
+        entry.reason =
+          directOverride === 'proxy' ? '手动代理（浏览器菜单）' : '实际体验慢，暂停直连并转代理'
+      }
+    } else if (settings.directFirst && runtime.directInjected && runtime.directUserAvailable) {
+      log('info', `直连探测 ${domain}（${testUrl}）`)
+      const directResult = await probeDirect(testUrl, settings)
+      if (!directResult.ok) {
+        entry.directProbeFailedAt = Date.now()
+        entry.directProbeStatus = Number(directResult.status) || 0
+        entry.directProbeReason = directResult.reason || ''
+      }
+      if (
+        state.paused ||
+        runtime.stopRequested ||
+        runtime.metricEpoch !== epoch ||
+        runtime.statusEpoch !== statusEpoch ||
+        state.domains[domain] !== entry
+      ) {
+        log('info', `丢弃 ${domain} 的过期直连探测结果（状态或监控类型已变化）`)
+        if (entry === state.domains[domain]) entry.refreshing = false
+        return
+      }
+      if (directResult.ok) {
+        applyDirectResult(domain, entry, directResult, settings, testUrl)
+        return
+      }
+      if (directResult.status === 407) {
+        // 直连用户名不在当前内核的测速入口里（通常是热重载到旧内核），停止探测直到重新注入。
+        runtime.directUserAvailable = false
+        log('warn', '直连探测用户名被拒绝（407），请重启内核以注入直连测速入口')
+      }
+      if (directEntry) {
+        log('info', `直连失败 ${domain}（${directResult.reason}），回退代理节点优化`)
+        demoteDirectEntry(domain, entry)
+      } else {
+        log('debug', `直连不可用 ${domain}（${directResult.reason}），进入代理节点优化`)
+      }
+    } else if (directEntry) {
+      log('info', `直连入口未就绪，${domain} 回退代理节点优化`)
+      demoteDirectEntry(domain, entry)
+    }
 
     log(
       'info',
@@ -2614,7 +3497,8 @@ export default (Plugin) => {
 
   const isNodeRule = (rule) => /rule_set=dao\d*-rs-\d+/.test(String(rule || ''))
   const isFallbackRule = (rule) => /rule_set=dao\d*-rs-fb-\d+/.test(String(rule || ''))
-  const isOwnRule = (rule) => isNodeRule(rule) || isFallbackRule(rule)
+  const isDirectRule = (rule) => /rule_set=dao\d*-rs-direct/.test(String(rule || ''))
+  const isOwnRule = (rule) => isNodeRule(rule) || isFallbackRule(rule) || isDirectRule(rule)
 
   const analyzeConnection = (conn) => {
     const proxies = getProxies()
@@ -2693,6 +3577,7 @@ export default (Plugin) => {
    */
   const markProvisional = (domain, entry, now = Date.now(), candidates = null) => {
     if (!entry || typeof entry !== 'object') return false
+    if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) return false
     const ttl = readConfig().provisionalTtlMs
     if (!(ttl > 0)) return false
     const node = entry.chosen || entry.lastChosen
@@ -2755,6 +3640,14 @@ export default (Plugin) => {
   /** 校验缓存条目的规则闭包是否仍然有效；返回 false 时条目已被置为 stale 或转临时映射 */
   const entryStillValid = (domain, entry, now) => {
     if (!entry || entry.status !== 'active' || !entry.chosen) return false
+    // 直连条目由 directEvidence 判定，不依赖节点闭包
+    if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+      const evidence = entry.directEvidence
+      if (!evidence || evidence.class !== 'ok' || Number(evidence.expiresAt) <= now) return false
+      entry.verification = evidence
+      entry.expiresAt = Number(evidence.expiresAt)
+      return true
+    }
     // 以 chosen 的最新证据为准：后续扩展上报的真实资源结果会更新 nodeAvailability
     const chosenEvidence = entry.nodeAvailability?.[entry.chosen]
     if (!chosenEvidence || chosenEvidence.class !== 'ok' || Number(chosenEvidence.expiresAt) <= now) {
@@ -2859,6 +3752,71 @@ export default (Plugin) => {
           if (entry.refreshing || runtime.inflight.has(host)) continue
           entry.refreshing = true
           enqueue({ domain: host, scope: entry.scope, force: false, reason: 'provisional' })
+          continue
+        }
+
+        // 直连映射：连接会命中插件自己的 direct 规则；TTL 到期时后台重探测，期间继续直连。
+        if (
+          entry &&
+          entry.status === 'active' &&
+          (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND)
+        ) {
+          // 浏览器菜单强制直连：保持直连并续期
+          const override = state.overrides[host]
+          const expBlocked = Number(state.experience[host]?.blockDirectUntil) > now
+          if (override === 'direct') {
+            entry.mode = 'direct'
+            entry.chosen = DAO_DIRECT_OUTBOUND
+            entry.status = 'active'
+            entry.directEvidence = manualDirectEvidence(now, config)
+            entry.verification = entry.directEvidence
+            entry.expiresAt = entry.directEvidence.expiresAt
+            continue
+          }
+          // 浏览器菜单强制代理/实际体验慢：立即撤销直连，走原路由后重新计算代理节点
+          if (override === 'proxy' || expBlocked) {
+            invalidateEntry(
+              host,
+              entry,
+              override === 'proxy' ? '手动代理（浏览器菜单）' : '实际体验慢，暂停直连',
+            )
+            if (entry.scope?.outbound) ensureFallbackFor(host, entry.scope)
+            continue
+          }
+          // 直连规则未注入/功能已关闭：直连映射在当前内核里并不生效，立即退回代理优化
+          if (!config.directFirst || !runtime.directInjected) {
+            invalidateEntry(
+              host,
+              entry,
+              config.directFirst ? '直连规则未注入，等待重新计算' : '直连优先已关闭，等待重新计算',
+            )
+            if (entry.scope?.outbound) ensureFallbackFor(host, entry.scope)
+            continue
+          }
+          const evidence = entry.directEvidence
+          const fresh =
+            !!evidence &&
+            evidence.class === 'ok' &&
+            Number(evidence.expiresAt) > now &&
+            now < entry.expiresAt
+          if (fresh) {
+            if (isDirectRule(conn.rule)) {
+              entry.appliedAt = entry.appliedAt || now
+              entry.observedNode = DAO_DIRECT_OUTBOUND
+            }
+            continue
+          }
+          // 直连用户名不可用（407/旧内核）：无法重探测，撤销后回到代理优化
+          if (!runtime.directUserAvailable) {
+            invalidateEntry(host, entry, '直连探测入口未就绪，等待重新计算')
+            if (entry.scope?.outbound) ensureFallbackFor(host, entry.scope)
+            continue
+          }
+          if (entry.refreshing && !hasRefreshJob(host)) entry.refreshing = false
+          if (entry.refreshing || runtime.inflight.has(host)) continue
+          if (runtime.queue.some((item) => item.domain === host)) continue
+          entry.refreshing = true
+          enqueue({ domain: host, scope: entry.scope, force: false, reason: 'direct-ttl' })
           continue
         }
 
@@ -3038,6 +3996,62 @@ export default (Plugin) => {
         refreshList.push({ domain, entry, force: false, reason: 'provisional' })
         continue
       }
+      // 直连条目：TTL 到期后后台重探测；期间继续沿用直连映射。
+      if (entry.status === 'active' && (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND)) {
+        const override = state.overrides[domain]
+        const expBlocked = Number(state.experience[domain]?.blockDirectUntil) > now
+        if (override === 'direct') {
+          entry.mode = 'direct'
+          entry.chosen = DAO_DIRECT_OUTBOUND
+          entry.status = 'active'
+          entry.directEvidence = manualDirectEvidence(now, settings)
+          entry.verification = entry.directEvidence
+          entry.expiresAt = entry.directEvidence.expiresAt
+          entry.provisionalUntil = 0
+          entry.provisionalAt = 0
+          entry.retryAt = 0
+          entry.unavailableReason = ''
+          continue
+        }
+        if (override === 'proxy' || expBlocked) {
+          invalidateEntry(
+            domain,
+            entry,
+            override === 'proxy' ? '手动代理（浏览器菜单）' : '实际体验慢，暂停直连',
+          )
+          if (entry.scope?.outbound) ensureFallbackFor(domain, entry.scope)
+          continue
+        }
+        if (!settings.directFirst || !runtime.directInjected) {
+          invalidateEntry(
+            domain,
+            entry,
+            settings.directFirst ? '直连规则未注入，等待重新计算' : '直连优先已关闭，等待重新计算',
+          )
+          if (entry.scope?.outbound) ensureFallbackFor(domain, entry.scope)
+          continue
+        }
+        const evidence = entry.directEvidence
+        const fresh =
+          !!evidence &&
+          evidence.class === 'ok' &&
+          Number(evidence.expiresAt) > now &&
+          now < entry.expiresAt
+        if (fresh) {
+          entry.verification = evidence
+          continue
+        }
+        if (!runtime.directUserAvailable) {
+          invalidateEntry(domain, entry, '直连探测入口未就绪，等待重新计算')
+          if (entry.scope?.outbound) ensureFallbackFor(domain, entry.scope)
+          continue
+        }
+        if (entry.refreshing || runtime.inflight.has(domain)) continue
+        if (runtime.queue.some((item) => item.domain === domain)) continue
+        refreshList.push({ domain, entry, force: false, reason: 'direct-ttl' })
+        continue
+      }
+
       if (entry.status === 'active' && entry.chosen) {
         const chosenEvidence = entry.nodeAvailability?.[entry.chosen]
         const verificationExpired =
@@ -3199,7 +4213,13 @@ export default (Plugin) => {
   }
 
   const invalidateEntry = (domain, entry, reason) => {
+    const wasDirect = entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND
     if (entry.chosen) entry.lastChosen = entry.chosen
+    if (wasDirect) {
+      entry.mode = 'proxy'
+      entry.directEvidence = null
+    }
+    if (entry.lastChosen === DAO_DIRECT_OUTBOUND) entry.lastChosen = null
     entry.status = 'stale'
     entry.chosen = null
     entry.verification = null
@@ -3209,6 +4229,21 @@ export default (Plugin) => {
     entry.reason = reason
     removeMapping(domain)
     clearFallbackFor(domain)
+    if (wasDirect) closeDomainConnectionsSoon(domain)
+  }
+
+  /** 直连规则集不可用时，把所有直连条目退回代理优化 */
+  const invalidateDirectEntries = (reason) => {
+    let count = 0
+    for (const [domain, entry] of Object.entries(state.domains)) {
+      if (!entry) continue
+      if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+        invalidateEntry(domain, entry, reason)
+        count++
+      }
+    }
+    runtime.directDomains = []
+    return count
   }
 
   /** 该域名是否仍有在途或排队中的计算任务 */
@@ -3227,7 +4262,7 @@ export default (Plugin) => {
    * 证据过期但仍在 ProvisionalTTL 宽限内时转为临时映射并保留 chosen；
    * 允许清单内的 stale 条目可按 lastChosen 复活为临时映射。
    */
-  const validateCachedEntries = (config) => {
+  const validateCachedEntries = (config, options = {}) => {
     const dropped = []
     let provisional = 0
     const now = Date.now()
@@ -3235,8 +4270,74 @@ export default (Plugin) => {
     const metric = settings.metric
     const leaves = new Set(collectConfigLeaves(config))
     const groups = buildConfigGroupMap(config)
+    const directAvailable =
+      options.directAvailable !== undefined ? !!options.directAvailable : settings.directFirst
     for (const [domain, entry] of Object.entries(state.domains)) {
       if (!entry) continue
+      // 直连条目：不依赖代理节点闭包，只校验直连证据与规则是否仍然适用
+      if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+        if (entry.status !== 'active' && entry.status !== 'provisional') continue
+        const fail = (reason) => {
+          invalidateEntry(domain, entry, reason)
+          dropped.push(domain)
+        }
+        const override = state.overrides[domain]
+        const expBlocked = Number(state.experience[domain]?.blockDirectUntil) > now
+        if (override === 'proxy' || expBlocked) {
+          fail(override === 'proxy' ? '手动代理（浏览器菜单）' : '实际体验慢，暂停直连')
+          continue
+        }
+        if (override === 'direct') {
+          entry.mode = 'direct'
+          entry.chosen = DAO_DIRECT_OUTBOUND
+          entry.status = 'active'
+          entry.directEvidence = manualDirectEvidence(now, settings)
+          entry.verification = entry.directEvidence
+          entry.expiresAt = entry.directEvidence.expiresAt
+          entry.provisionalUntil = 0
+          entry.provisionalAt = 0
+          entry.retryAt = 0
+          entry.unavailableReason = ''
+          continue
+        }
+        if (!directAvailable) {
+          fail('直连优先已关闭，等待重新计算')
+          continue
+        }
+        if (entry.scopeInvalid) {
+          fail('路由规则已变化，等待重新访问')
+          continue
+        }
+        const evidence = entry.directEvidence
+        const evidenceExpires = Number(evidence?.expiresAt) || 0
+        const grace = settings.provisionalTtlMs
+        if (!evidence || evidence.class !== 'ok') {
+          fail('直连证据缺失')
+          continue
+        }
+        if (evidenceExpires <= now && !(grace > 0 && evidenceExpires + grace > now)) {
+          fail('直连证据已过期')
+          continue
+        }
+        const scope = entry.scope || {}
+        if (scope.kind === 'final' && config.route?.final !== scope.outbound) {
+          fail('兜底出站已变化')
+          continue
+        }
+        entry.mode = 'direct'
+        entry.chosen = DAO_DIRECT_OUTBOUND
+        entry.status = 'active'
+        entry.verification = evidence
+        entry.expiresAt = evidenceExpires
+        entry.provisionalUntil = 0
+        entry.provisionalAt = 0
+        entry.retryAt = 0
+        entry.unavailableReason = ''
+        if (evidenceExpires <= now) {
+          entry.reason = '直连证据已过期，宽限期内继续直连并在后台重探测'
+        }
+        continue
+      }
       const eligible =
         entry.status === 'active' ||
         entry.status === 'provisional' ||
@@ -3396,6 +4497,14 @@ export default (Plugin) => {
       if (runtime.fallbackWriteTimer) clearTimeout(runtime.fallbackWriteTimer)
       runtime.fallbackWriteTimer = 0
       runtime.fallbackInjected = false
+      runtime.directDomains = []
+      runtime.lastDirectWritten = ''
+      runtime.directWriteDirty = false
+      if (runtime.directWriteTimer) clearTimeout(runtime.directWriteTimer)
+      runtime.directWriteTimer = 0
+      runtime.directInjected = false
+      runtime.directUser = ''
+      runtime.directUserAvailable = false
       leaves.forEach((tag, index) => {
         runtime.slots[tag] = index
         runtime.slotNodes[index] = tag
@@ -3437,7 +4546,9 @@ export default (Plugin) => {
       }
       state.routeHash = routeHash
 
-      const { dropped, provisional } = validateCachedEntries(config)
+      const { dropped, provisional } = validateCachedEntries(config, {
+        directAvailable: settings.directFirst,
+      })
       if (dropped.length) {
         log('warn', `配置变化，已失效 ${dropped.length} 个域名缓存`, dropped.slice(0, 20))
       }
@@ -3448,6 +4559,10 @@ export default (Plugin) => {
       for (const [domain, entry] of Object.entries(state.domains)) {
         if (!entry || !entry.chosen) continue
         if (entry.status !== 'active' && entry.status !== 'provisional') continue
+        if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+          if (settings.directFirst) runtime.directDomains.push(domain)
+          continue
+        }
         const slot = runtime.slots[entry.chosen]
         if (slot === undefined) continue
         runtime.slotDomains[slot].push(domain)
@@ -3461,6 +4576,33 @@ export default (Plugin) => {
       }
       const okSlots = Object.keys(runtime.slotNodes).filter((slot) => fileOk[slot])
       if (!okSlots.length) throw new Error('没有可用的规则集文件')
+
+      // 直连规则集：与节点规则集同时写好；写失败则本次不注入直连规则
+      if (settings.directFirst) {
+        runtime.directUser = directTestUser()
+        runtime.directInjected = true
+        const directFileOk = await writeDirectFile(true)
+        if (!directFileOk) {
+          runtime.directInjected = false
+          invalidateDirectEntries('直连规则集写入失败，等待重新计算')
+          log('warn', '直连规则集写入失败，本次不注入直连规则')
+        }
+      } else {
+        runtime.directInjected = false
+        runtime.directDomains = []
+      }
+      if (runtime.directInjected) {
+        const existingDirect = (config.outbounds || []).find(
+          (outbound) => outbound && outbound.tag === DAO_DIRECT_OUTBOUND,
+        )
+        if (!existingDirect) {
+          config.outbounds.push({ type: 'direct', tag: DAO_DIRECT_OUTBOUND })
+        } else if (String(existingDirect.type || '').toLowerCase() !== 'direct') {
+          runtime.directInjected = false
+          invalidateDirectEntries('配置中的 direct 出站不是直连类型，等待重新计算')
+          log('warn', '配置中的 direct 出站不是直连类型，本次不注入直连规则')
+        }
+      }
 
       // 先行规则集：先按 state 重建列表，再写文件；写失败的槽位不注入该条规则
       runtime.fallbackInjected = Object.keys(runtime.fallbackNodes).length > 0
@@ -3493,15 +4635,22 @@ export default (Plugin) => {
       runtime.authPass = `dao-${hashString(Plugin.id + ':test:v2')}`
       runtime.requireAuth = true
       runtime.testInboundTag = `${runtime.prefix}-test-in`
+      const testUsers = Object.keys(runtime.slotNodes).map((slot) => ({
+        username: `${runtime.prefix}u${slot}`,
+        password: runtime.authPass,
+      }))
+      if (runtime.directInjected) {
+        testUsers.push({ username: runtime.directUser, password: runtime.authPass })
+        runtime.directUserAvailable = true
+      } else {
+        runtime.directUserAvailable = false
+      }
       config.inbounds.push({
         type: 'mixed',
         tag: runtime.testInboundTag,
         listen: '127.0.0.1',
         listen_port: testPort,
-        users: Object.keys(runtime.slotNodes).map((slot) => ({
-          username: `${runtime.prefix}u${slot}`,
-          password: runtime.authPass,
-        })),
+        users: testUsers,
       })
 
       // 规则集定义（local + source，sing-box 自动热加载文件变化）
@@ -3521,6 +4670,14 @@ export default (Plugin) => {
           path: await Plugins.AbsolutePath(fallbackFilePath(Number(slot))),
         })
       }
+      if (runtime.directInjected) {
+        config.route.rule_set.push({
+          tag: `${runtime.prefix}${DAO_DIRECT_RULESET_SUFFIX}`,
+          type: 'local',
+          format: 'source',
+          path: await Plugins.AbsolutePath(directFilePath()),
+        })
+      }
 
       // 测速路由：auth_user 直接指向节点，必须位于所有业务规则之前
       const testRules = Object.keys(runtime.slotNodes).map((slot) => ({
@@ -3528,6 +4685,14 @@ export default (Plugin) => {
         auth_user: `${runtime.prefix}u${slot}`,
         outbound: runtime.slotNodes[slot],
       }))
+      if (runtime.directInjected) {
+        // 直连探测用户名固定走内置 direct，绕过所有业务分流
+        testRules.unshift({
+          action: 'route',
+          auth_user: runtime.directUser,
+          outbound: DAO_DIRECT_OUTBOUND,
+        })
+      }
 
       // 节点路由：按规则目标的闭包给域名指定节点
       const nodeRules = okSlots.map((slot) => {
@@ -3540,6 +4705,19 @@ export default (Plugin) => {
         if (!settings.includeUDP) rule.network = 'tcp'
         return rule
       })
+
+      // 直连路由：排在节点规则之前，直连判定优先于代理节点映射
+      const directRules = []
+      if (runtime.directInjected) {
+        const rule = {
+          action: 'route',
+          clash_mode: 'rule',
+          rule_set: [`${runtime.prefix}${DAO_DIRECT_RULESET_SUFFIX}`],
+          outbound: DAO_DIRECT_OUTBOUND,
+        }
+        if (!settings.includeUDP) rule.network = 'tcp'
+        directRules.push(rule)
+      }
 
       // 先行路由：尚未算出结果的域名先走规则目标闭包里的 urltest 子组；排在节点规则之后
       const fallbackRules = okFallbackSlots.map((slot) => {
@@ -3569,6 +4747,7 @@ export default (Plugin) => {
         ...testRules,
         ...sniffRules,
         ...originalRules.slice(0, insertIndex),
+        ...directRules,
         ...nodeRules,
         ...fallbackRules,
         ...originalRules.slice(insertIndex),
@@ -3579,7 +4758,7 @@ export default (Plugin) => {
       runtime.lastInjectionError = ''
       log(
         'info',
-        `已注入：${leaves.length} 个节点，${okSlots.length} 个本地规则集${okFallbackSlots.length ? ` + ${okFallbackSlots.length} 个先行规则集` : ''}，测速入口 127.0.0.1:${testPort}（${runtime.slotDomains ? Object.values(runtime.slotDomains).reduce((n, list) => n + list.length, 0) : 0} 个域名映射，${runtime.fallbackDomains ? Object.values(runtime.fallbackDomains).reduce((n, list) => n + list.length, 0) : 0} 个先行域名）`,
+        `已注入：${leaves.length} 个节点，${okSlots.length} 个本地规则集${okFallbackSlots.length ? ` + ${okFallbackSlots.length} 个先行规则集` : ''}${runtime.directInjected ? ' + 1 个直连规则集' : ''}，测速入口 127.0.0.1:${testPort}（${runtime.slotDomains ? Object.values(runtime.slotDomains).reduce((n, list) => n + list.length, 0) : 0} 个域名映射，${runtime.directDomains.length} 个直连域名，${runtime.fallbackDomains ? Object.values(runtime.fallbackDomains).reduce((n, list) => n + list.length, 0) : 0} 个先行域名）`,
       )
       return config
     } catch (error) {
@@ -3595,7 +4774,33 @@ export default (Plugin) => {
     try {
       if (!Plugins.APP_TITLE.includes('SingBox')) return runtime.injected
       const text = await Plugins.ReadFile('data/sing-box/config.json')
-      return /"(dao\d*)-test-in"/.test(text) || /"(dao\d*)-rs-\d+"/.test(text)
+      const config = JSON.parse(text)
+      const rules = Array.isArray(config?.route?.rules) ? config.route.rules : []
+      const testInbound = (config?.inbounds || []).find((item) =>
+        /^dao\d*-test-in$/.test(String(item?.tag || '')),
+      )
+      if (!testInbound) return false
+      if (!readConfig().directFirst) return true
+      // 直连优先开启时，旧内核缺少直连用户名/直连 auth 路由/直连规则集都算未注入，需要重启内核补齐。
+      // 必须同时校验 auth_user → direct 的测速路由，否则直连探测会被普通分流接管，可能把代理响应误判为直连。
+      const prefix = String(testInbound.tag).replace(/-test-in$/, '')
+      const directUser = (Array.isArray(testInbound.users) ? testInbound.users : []).find((user) =>
+        /^dao\d*ud$/.test(String(user?.username || '')),
+      )
+      if (!directUser) return false
+      const directTag = `${prefix}${DAO_DIRECT_RULESET_SUFFIX}`
+      const hasDirectAuth = rules.some(
+        (rule) => rule && rule.auth_user === directUser.username && rule.outbound === DAO_DIRECT_OUTBOUND,
+      )
+      const hasDirectRule = rules.some(
+        (rule) =>
+          rule &&
+          Array.isArray(rule.rule_set) &&
+          rule.rule_set.length === 1 &&
+          String(rule.rule_set[0]) === directTag &&
+          rule.outbound === DAO_DIRECT_OUTBOUND,
+      )
+      return hasDirectAuth && hasDirectRule
     } catch {
       return runtime.injected
     }
@@ -3618,6 +4823,15 @@ export default (Plugin) => {
     if (runtime.fallbackWriteTimer) clearTimeout(runtime.fallbackWriteTimer)
     runtime.fallbackWriteTimer = 0
     runtime.fallbackInjected = false
+    runtime.directDomains = []
+    runtime.lastDirectWritten = ''
+    runtime.directWriteDirty = false
+    if (runtime.directWriteTimer) clearTimeout(runtime.directWriteTimer)
+    runtime.directWriteTimer = 0
+    runtime.directInjected = false
+    runtime.directUser = ''
+    runtime.directUserAvailable = false
+    clearCloseTimers()
     runtime.testPort = 0
     runtime.testInboundTag = ''
     runtime.requireAuth = false
@@ -3696,6 +4910,20 @@ export default (Plugin) => {
       if (!testPort) return false
       const users = Array.isArray(inbound.users) ? inbound.users : []
       const firstUser = users[0]
+      const directUserTag = `${prefix}${DAO_DIRECT_USER_SUFFIX}`
+      const directUser = users.find((item) => String(item?.username || '') === directUserTag)
+      const directRuleTag = `${prefix}${DAO_DIRECT_RULESET_SUFFIX}`
+      const hasDirectRule = rules.some(
+        (rule) =>
+          rule &&
+          Array.isArray(rule.rule_set) &&
+          rule.rule_set.length === 1 &&
+          String(rule.rule_set[0]) === directRuleTag &&
+          String(rule.outbound || '') === DAO_DIRECT_OUTBOUND,
+      )
+      const hasDirectAuth = rules.some(
+        (rule) => rule && rule.auth_user === directUserTag && rule.outbound === DAO_DIRECT_OUTBOUND,
+      )
 
       runtime.prefix = prefix
       runtime.slots = slots
@@ -3708,6 +4936,15 @@ export default (Plugin) => {
       runtime.lastFallbackWritten = {}
       runtime.fallbackWriteDirty.clear()
       runtime.fallbackInjected = Object.keys(fallbackNodes).length > 0
+      runtime.directDomains = []
+      runtime.lastDirectWritten = ''
+      runtime.directWriteDirty = false
+      if (runtime.directWriteTimer) clearTimeout(runtime.directWriteTimer)
+      runtime.directWriteTimer = 0
+      runtime.directInjected = hasDirectRule
+      runtime.directUser = directUserTag
+      // 缺少 auth_user → direct 的测速路由时不能探测：请求会被普通分流接管，可能把代理响应当成直连
+      runtime.directUserAvailable = !!directUser && hasDirectAuth
       runtime.testPort = testPort
       runtime.testInboundTag = `${prefix}-test-in`
       runtime.requireAuth = users.length > 0
@@ -3717,7 +4954,9 @@ export default (Plugin) => {
       runtime.injectedAt = Date.now()
       runtime.lastInjectionError = ''
 
-      const { dropped, provisional } = validateCachedEntries(config)
+      const { dropped, provisional } = validateCachedEntries(config, {
+        directAvailable: readConfig().directFirst && runtime.directInjected,
+      })
       if (dropped.length) {
         log('warn', `恢复注入状态时已失效 ${dropped.length} 个域名缓存`, dropped.slice(0, 20))
       }
@@ -3731,9 +4970,10 @@ export default (Plugin) => {
       if (runtime.fallbackInjected) {
         await writeFallbackFiles(Object.keys(fallbackNodes).map(Number), true)
       }
+      if (runtime.directInjected) await writeDirectFile(true)
       log(
         'info',
-        `已从当前内核配置恢复注入状态：${Object.keys(slotNodes).length} 个节点槽位，${fallbackRules.length} 个先行规则集，测速入口 127.0.0.1:${testPort}`,
+        `已从当前内核配置恢复注入状态：${Object.keys(slotNodes).length} 个节点槽位，${fallbackRules.length} 个先行规则集${runtime.directInjected ? '，1 个直连规则集' : ''}，测速入口 127.0.0.1:${testPort}`,
       )
       return true
     } catch (error) {
@@ -3815,7 +5055,9 @@ export default (Plugin) => {
   const ensureRuntime = async () => {
     ensureConnectionsHandler()
     startSweepTimer()
+    startExperienceWatchdog()
     await healPluginEntry()
+    await ensureExperienceServer().catch(() => {})
   }
 
   /**
@@ -3910,6 +5152,66 @@ export default (Plugin) => {
         value: true,
         options: [],
       })
+      ensureItem({
+        id: 'ID_dbn_directfirst',
+        title: '直连优先（国内可直连域名）',
+        description:
+          '先探测域名能否从本机直连（收到任意 HTTP 响应即算可直连，含 401/403；407/超时/连接重置除外），可直连就写直连映射并跳过代理节点测速。默认开启；修改后需重启内核注入直连测速用户名与直连规则。',
+        key: 'DirectFirst',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_directttl',
+        title: '直连缓存时间（分钟）',
+        description:
+          '直连判定结果的缓存周期，默认 1440（24 小时），到期后台重新探测，期间继续沿用直连映射。直连通常比代理节点稳定，建议设置得比普通缓存时间更长。',
+        key: 'DirectCacheTTL',
+        component: 'Input',
+        value: '1440',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_experience',
+        title: '实际体验上报（浏览器扩展）',
+        description:
+          '开启后插件在本机启动 127.0.0.1 的 HTTP 服务，供 Chrome 扩展上报页面真实加载耗时；直连体验过慢会自动暂停直连并转代理，也可在扩展弹窗里手动强制直连/代理。默认开启。',
+        key: 'ExperienceEnabled',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_experienceport',
+        title: '体验上报端口',
+        description:
+          '实际体验上报 HTTP 服务的起始端口，默认 20125；被占用时自动向后尝试 10 个端口。Chrome 扩展会按同一范围自动发现端口。',
+        key: 'ExperiencePort',
+        component: 'Input',
+        value: '20125',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_experienceslow',
+        title: '实际体验慢阈值（毫秒）',
+        description:
+          '直连页面 TTFB 超过该值（或加载耗时超过 3 倍）即认为实际体验慢，暂停直连并转代理。默认 800ms；可在浏览器菜单里强制直连覆盖。',
+        key: 'ExperienceSlowMs',
+        component: 'Input',
+        value: '800',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_experienceblock',
+        title: '直连暂停时长（分钟）',
+        description:
+          '实际体验慢后暂停直连的时长，默认 360（6 小时）；到期后允许重新尝试直连。浏览器菜单强制代理/直连不受该时长限制。',
+        key: 'ExperienceBlockMinutes',
+        component: 'Input',
+        value: '360',
+        options: [],
+      })
       const infoItem = next.configuration.find((item) => item && item.key === 'InfoNodePattern')
       if (infoItem) {
         infoItem.description =
@@ -3961,13 +5263,41 @@ export default (Plugin) => {
     lines.push(`### 基本信息`)
     lines.push(`- 域名：\`${entry.domain}\``)
     lines.push(`- 状态：${DAO_ENTRY_STATUS_TEXT[entry.status] || entry.status}${entry.refreshing ? '（刷新中）' : ''}`)
+    lines.push(`- 路由模式：${DAO_ROUTE_MODE_TEXT[entry.mode] || DAO_ROUTE_MODE_TEXT.proxy}`)
     lines.push(`- 最优类型：${DAO_METRIC_TEXT[entry.metric] || entry.metric}`)
     lines.push(`- 测试地址：\`${entry.testUrl || '-'}\``)
     lines.push(
       `- 缓存：${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '-'} → ${entry.expiresAt ? new Date(entry.expiresAt).toLocaleString() : '-'}`,
     )
-    lines.push(`- 选中节点：${entry.chosen || '未固定'}`)
+    lines.push(
+      `- 选中出站：${
+        entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND
+          ? 'direct（直连）'
+          : entry.chosen || '未固定'
+      }`,
+    )
     if (entry.lastChosen && entry.lastChosen !== entry.chosen) lines.push(`- 上轮节点：${entry.lastChosen}`)
+    if (entry.directEvidence) {
+      const d = entry.directEvidence
+      lines.push(
+        `- 直连证据：HTTP ${d.status || '-'} · TTFB ${d.ttfbMs ?? '-'}ms · ${d.reason || '-'} · 有效至 ${d.expiresAt ? new Date(d.expiresAt).toLocaleString() : '-'}`,
+      )
+    }
+    const realExp = state.experience[entry.domain]
+    const override = state.overrides[entry.domain]
+    if (realExp) {
+      lines.push(
+        `- 实际体验：TTFB ${realExp.ttfbMs ?? '-'}ms · 加载 ${realExp.loadMs ?? '-'}ms · DCL ${realExp.dclMs ?? '-'}ms · 资源 ${realExp.resourceCount ?? '-'} 个/${realExp.resourceBytes ?? '-'}B · 路由 ${realExp.route || '-'} · ${realExp.at ? new Date(realExp.at).toLocaleString() : '-'}`,
+      )
+    }
+    if (override) {
+      lines.push(`- 手动覆盖：${override === 'direct' ? '强制直连' : '强制代理'}（浏览器菜单）`)
+    }
+    if (Number(realExp?.blockDirectUntil) > Date.now()) {
+      lines.push(
+        `- 直连暂停至：${new Date(realExp.blockDirectUntil).toLocaleString()}（实际体验慢，可在浏览器菜单强制直连）`,
+      )
+    }
     if (entry.unavailableReason) {
       lines.push(
         `- 无可行节点原因：${DAO_EMPTY_REASON_TEXT[entry.unavailableReason] || entry.unavailableReason}`,
@@ -3980,10 +5310,16 @@ export default (Plugin) => {
       )
     }
     const availability = entry.availability || {}
-    lines.push(
-      `- 可用性：ok ${availability.ok || 0} · blocked ${availability.blocked || 0} · ambiguous ${availability.ambiguous || 0} · auth ${availability.auth_required || 0} · 404 ${availability.not_found || 0} · 5xx ${availability.server_error || 0} · 网络 ${availability.network_error || 0} · 未知 ${availability.unknown || 0}`,
-    )
-    lines.push(`- 可行节点（${entry.feasible?.length || 0}）：${(entry.feasible || []).slice(0, 60).map((item) => (typeof item === 'string' ? item : item?.node)).filter(Boolean).join('、') || '-'}`)
+    if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+      lines.push(
+        `- 可用性：直连探测通过（HTTP ${entry.directEvidence?.status || '-'}，TTFB ${entry.directEvidence?.ttfbMs ?? '-'}ms），不参与代理节点候选与测速`,
+      )
+    } else {
+      lines.push(
+        `- 可用性：ok ${availability.ok || 0} · blocked ${availability.blocked || 0} · ambiguous ${availability.ambiguous || 0} · auth ${availability.auth_required || 0} · 404 ${availability.not_found || 0} · 5xx ${availability.server_error || 0} · 网络 ${availability.network_error || 0} · 未知 ${availability.unknown || 0}`,
+      )
+      lines.push(`- 可行节点（${entry.feasible?.length || 0}）：${(entry.feasible || []).slice(0, 60).map((item) => (typeof item === 'string' ? item : item?.node)).filter(Boolean).join('、') || '-'}`)
+    }
     if (entry.score !== null && entry.score !== undefined) lines.push(`- 评分：${Number(entry.score).toFixed(2)}`)
     if (entry.reason) lines.push(`- 备注：${entry.reason}`)
     lines.push(`- 缓存指纹：\`${entry.fingerprint || '-'}\``)
@@ -3999,13 +5335,18 @@ export default (Plugin) => {
     const mapped = Object.values(runtime.slotDomains).some(
       (list) => Array.isArray(list) && list.includes(entry.domain),
     )
+    const directMapped = runtime.directDomains.includes(entry.domain)
     const fallbackMapped = Object.values(runtime.fallbackDomains).some(
       (list) => Array.isArray(list) && list.includes(entry.domain),
     )
     const expired = !!entry.expiresAt && Date.now() >= entry.expiresAt
     lines.push(
       `- 映射状态：${
-        mapped
+        directMapped
+          ? expired
+            ? '已写入（直连，软 TTL 已过期，沿用直连）'
+            : '已写入（直连）'
+          : mapped
           ? entry.status === 'provisional'
             ? '已写入（临时沿用上次节点，后台刷新中）'
             : expired
@@ -4067,6 +5408,9 @@ export default (Plugin) => {
             <div><div style="opacity:.6">注入方式</div><b>{{ ruleSetText }}</b></div>
             <div><div style="opacity:.6">测速入口</div><b>{{ testText }}</b></div>
             <div><div style="opacity:.6">缓存域名</div><b>{{ domainCount }}</b></div>
+            <div><div style="opacity:.6">直连域名</div><b>{{ directCount }}</b></div>
+            <div><div style="opacity:.6">直连缓存</div><b>{{ directTtlText }}</b></div>
+            <div><div style="opacity:.6">体验上报</div><b>{{ experienceText }}</b></div>
             <div><div style="opacity:.6">队列 / 进行中</div><b>{{ queueText }}</b></div>
             <div><div style="opacity:.6">节点健康</div><b>{{ healthText }}</b></div>
           </div>
@@ -4087,7 +5431,9 @@ export default (Plugin) => {
           </template>
           <Table :columns="columns" :data-source="rows" style="max-height:42vh;" />
           <div style="padding:8px 8px 0;font-size:12px;opacity:.65;line-height:1.7;">
-            <div>映射：✅ 可用性证据有效且已写入 · ⚠️ 临时沿用上次节点/软 TTL 已过期 · ↗️ 未算出结果，先行走 urltest 组 · ⏳ 尚未写入/未固定 · 暂停。</div>
+            <div>映射：✅ 代理节点可用性证据有效且已写入 · 🔗 直连已验证并写入 · ⚠️ 临时沿用上次节点/软 TTL 已过期 · ↗️ 未算出结果，先行走 urltest 组 · ⏳ 尚未写入/未固定 · 暂停。</div>
+            <div>直连：状态为「直连」的域名已通过本机直连探测（任意 HTTP 响应，含 401/403），写入 rs-direct 规则集并跳过代理节点测速；到期后后台重探测，期间继续直连。</div>
+            <div>实际体验：Chrome 扩展上报页面 TTFB/加载耗时；直连体验过慢会自动暂停直连并转代理，浏览器菜单可强制直连/代理/恢复自动。</div>
             <div>可用性证据过期后，宽限期（ProvisionalTTL）内继续沿用上次选中节点；超期或结构失效才撤销映射并回退原链路。无可行节点时不按延迟兜底。</div>
           </div>
           <div v-if="!rows.length" style="padding:24px;text-align:center;opacity:.5;">暂无缓存域名</div>
@@ -4134,6 +5480,7 @@ export default (Plugin) => {
         const statusText = (status) => {
           const map = {
             active: '缓存有效',
+            direct: '直连',
             refreshing: '刷新中',
             provisional: '临时沿用上次节点',
             expired: '已过期（沿用）',
@@ -4155,7 +5502,7 @@ export default (Plugin) => {
             align: 'center',
             customRender: ({ value }) => {
               const color =
-                value === 'active'
+                value === 'active' || value === 'direct'
                   ? 'green'
                   : value === 'expired' || value === 'no_sample' || value === 'provisional'
                     ? 'orange'
@@ -4174,6 +5521,7 @@ export default (Plugin) => {
             customRender: ({ value }) => DAO_METRIC_TEXT[value] || value || '-',
           },
           { title: '可用性(ok/候选)', key: 'availability', align: 'center' },
+          { title: '实际体验', key: 'experience', minWidth: '140px' },
           { title: '最优节点', key: 'chosen', minWidth: '180px' },
           { title: '延迟(ms)', key: 'delay', align: 'center' },
           { title: '速度(KB/s)', key: 'speed', align: 'center' },
@@ -4215,6 +5563,7 @@ export default (Plugin) => {
           for (const list of Object.values(runtime.fallbackDomains)) {
             if (Array.isArray(list)) for (const domain of list) fallbackMappedDomains.add(domain)
           }
+          const directMappedDomains = new Set(Array.isArray(runtime.directDomains) ? runtime.directDomains : [])
           const list = Object.values(state.domains)
             .filter((entry) => entry && entry.domain && (!text || entry.domain.includes(text)))
             .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0))
@@ -4228,40 +5577,62 @@ export default (Plugin) => {
             const chosenSpeed =
               (typeof feasibleItem === 'object' ? feasibleItem?.speedKbps : null) ?? chosenRow?.speedKbps
             const expired = !!entry.expiresAt && now >= entry.expiresAt
+            const directEntry = entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND
+            const directActive = directEntry && entry.status === 'active'
+            const directMapped = directMappedDomains.has(entry.domain)
+            const realExp = state.experience[entry.domain]
             const mapped = mappedDomains.has(entry.domain)
             const fallbackMapped = fallbackMappedDomains.has(entry.domain)
             const status = entry.refreshing
               ? 'refreshing'
-              : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
-                ? 'no_sample'
-                : entry.status === 'active' && expired
-                  ? mapped
-                    ? 'expired'
-                    : 'stale'
-                  : entry.status
+              : directActive
+                ? expired
+                  ? 'expired'
+                  : 'direct'
+                : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
+                  ? 'no_sample'
+                  : entry.status === 'active' && expired
+                    ? mapped
+                      ? 'expired'
+                      : 'stale'
+                    : entry.status
             return {
               id: entry.domain,
               domain: entry.domain,
               status,
-              metric: entry.metric,
-              availability: `${Number(entry.availability?.ok) || 0}/${entry.candidates?.length || 0}`,
-              chosen: entry.chosen || '未固定',
-              delay: chosenDelay ?? '-',
-              speed: chosenSpeed ? Number(chosenSpeed).toFixed(1) : '-',
-              score: entry.score !== null && entry.score !== undefined ? Number(entry.score).toFixed(1) : '-',
+              metric: directEntry ? '-' : entry.metric,
+              availability: directActive
+                ? '直连'
+                : `${Number(entry.availability?.ok) || 0}/${entry.candidates?.length || 0}`,
+              experience: realExp
+                ? `${realExp.ttfbMs ?? '-'} / ${realExp.loadMs ?? '-'}${realExp.route === 'direct' ? ' · 直连' : realExp.route === 'proxy' ? ' · 代理' : ''}`
+                : '-',
+              chosen: directActive ? '直连' : entry.chosen || '未固定',
+              delay: directActive ? entry.directEvidence?.ttfbMs ?? '-' : chosenDelay ?? '-',
+              speed: directEntry ? '-' : chosenSpeed ? Number(chosenSpeed).toFixed(1) : '-',
+              score:
+                directEntry
+                  ? '-'
+                  : entry.score !== null && entry.score !== undefined
+                    ? Number(entry.score).toFixed(1)
+                    : '-',
               outbound: entry.scope?.outbound || '-',
-              candidates: entry.candidates?.length || 0,
+              candidates: directEntry ? '-' : entry.candidates?.length || 0,
               rule: entry.scope?.rule || '-',
               expiresAt: entry.expiresAt,
               applied: pausedNow
                 ? '暂停'
-                : mapped
-                  ? entry.status === 'provisional' || expired
+                : directMapped
+                  ? expired
                     ? '⚠️'
-                    : '✅'
-                  : fallbackMapped
-                    ? '↗️'
-                    : '⏳',
+                    : '🔗'
+                  : mapped
+                    ? entry.status === 'provisional' || expired
+                      ? '⚠️'
+                      : '✅'
+                    : fallbackMapped
+                      ? '↗️'
+                      : '⏳',
             }
           })
         })
@@ -4294,6 +5665,8 @@ export default (Plugin) => {
               let active = 0
               for (const entry of entries) {
                 if (!entry || entry.scope?.outbound !== proxy.name) continue
+                // 直连条目不再由该策略组管控，单独计入「直连域名」
+                if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) continue
                 if (entry.status === 'active' || entry.status === 'pending' || entry.status === 'provisional') cached++
                 if (entry.status === 'active' || entry.status === 'provisional') active++
               }
@@ -4406,10 +5779,27 @@ export default (Plugin) => {
             tick.value
             const nodeCount = Object.keys(runtime.slotNodes).length
             const fbCount = Object.keys(runtime.fallbackNodes).length
-            return `${nodeCount} 个本地规则集${fbCount ? ` + ${fbCount} 个先行规则集` : ''}`
+            const directCount = runtime.directInjected ? 1 : 0
+            return `${nodeCount} 个本地规则集${fbCount ? ` + ${fbCount} 个先行规则集` : ''}${directCount ? ' + 1 个直连规则集' : ''}`
           }),
           testText: computed(() => (tick.value, runtime.testPort ? '127.0.0.1:' + runtime.testPort : '-')),
           domainCount: computed(() => (tick.value, Object.keys(state.domains).length)),
+          directCount: computed(
+            () =>
+              (tick.value,
+              Object.values(state.domains).filter(
+                (entry) => entry && (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND),
+              ).length),
+          ),
+          directTtlText: computed(
+            () => (tick.value, Math.round(readConfig().directTtlMs / 60000) + ' 分钟'),
+          ),
+          experienceText: computed(() => {
+            tick.value
+            const settings = readConfig()
+            if (!settings.experienceEnabled) return '已关闭'
+            return `${runtime.experiencePort ? '127.0.0.1:' + runtime.experiencePort : '未启动'} · ${Object.keys(state.experience).length} 个域名`
+          }),
           queueText: computed(() => (tick.value, runtime.queue.length + ' / ' + runtime.inflight.size)),
           healthText: computed(() => {
             tick.value
@@ -4687,6 +6077,11 @@ export default (Plugin) => {
         invalidateEntry(domain, entry, '路由规则已变化，等待重新访问')
         continue
       }
+      // 直连与最优类型无关：保留直连映射，只更新记录中的 metric
+      if (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND) {
+        entry.metric = metric
+        continue
+      }
       if (entry.status === 'pending') {
         // 指标已变化，旧的 pending 结果不再有效，直接失效等待重新访问
         invalidateEntry(domain, entry, '最优类型已变化，等待重新计算')
@@ -4860,6 +6255,10 @@ export default (Plugin) => {
   const onDisabled = async () => {
     await loadState()
     log('info', '插件已禁用')
+    clearCloseTimers()
+    if (runtime.experienceTimer) clearInterval(runtime.experienceTimer)
+    runtime.experienceTimer = 0
+    await stopExperienceServer().catch(() => {})
     stopSweepTimer()
     state.paused = true
     runtime.stopRequested = true
@@ -4917,6 +6316,7 @@ export default (Plugin) => {
             await writeFallbackFiles(Object.keys(runtime.fallbackNodes).map(Number), true)
             if (added) log('info', `已为 ${added} 个待定域名重建先行路由`)
           }
+          if (runtime.directInjected) await writeDirectFile(true)
           log('info', '内核已启动，分流规则已注入')
         } else {
           log('warn', '内核已启动，但插件运行时映射未初始化或配置中未找到注入项，请重启内核以使插件生效')
@@ -4944,6 +6344,7 @@ export default (Plugin) => {
 
   const onCoreStopped = async () => {
     await loadState()
+    clearCloseTimers()
     runtime.coreRunning = false
     runtime.injected = false
     runtime.stopRequested = true
@@ -4999,6 +6400,47 @@ export default (Plugin) => {
       if (String(old?.ProvisionalTTL) !== String(config?.ProvisionalTTL)) {
         log('info', '临时映射宽限已修改；已存在的临时映射仍按原 provisionalUntil 生效')
       }
+      if (String(old?.DirectFirst) !== String(config?.DirectFirst)) {
+        const enabled = !(config?.DirectFirst === false || config?.DirectFirst === 'false')
+        if (enabled) {
+          log('warn', '直连优先已开启，需要重启内核后注入直连测速用户名和直连规则')
+          Plugins.message.warn('直连优先已开启，请重启内核后生效')
+        } else {
+          const count = invalidateDirectEntries('直连优先已关闭，等待重新计算')
+          await writeDirectFile(true)
+          log('info', `直连优先已关闭，已撤销 ${count} 个直连映射`)
+        }
+      }
+      if (String(old?.DirectCacheTTL) !== String(config?.DirectCacheTTL)) {
+        const ttl = readConfig().directTtlMs
+        let updated = 0
+        for (const entry of Object.values(state.domains)) {
+          if (!entry || (entry.mode !== 'direct' && entry.chosen !== DAO_DIRECT_OUTBOUND)) continue
+          if (!entry.directEvidence) continue
+          entry.directEvidence.expiresAt = Number(entry.directEvidence.at || Date.now()) + ttl
+          entry.expiresAt = entry.directEvidence.expiresAt
+          updated++
+        }
+        if (updated) scheduleSave()
+        log('info', `直连缓存周期已修改为 ${Math.round(ttl / 60000)} 分钟，已更新 ${updated} 个直连条目`)
+      }
+      if (
+        String(old?.ExperienceEnabled) !== String(config?.ExperienceEnabled) ||
+        String(old?.ExperiencePort) !== String(config?.ExperiencePort)
+      ) {
+        await stopExperienceServer()
+        await ensureExperienceServer()
+        const settings = readConfig()
+        log(
+          'info',
+          `实际体验上报设置已更新：${settings.experienceEnabled ? '开启' : '关闭'}，端口 ${
+            runtime.experiencePort ? `127.0.0.1:${runtime.experiencePort}` : '未启动'
+          }`,
+        )
+      }
+      if (String(old?.ExperienceSlowMs) !== String(config?.ExperienceSlowMs)) {
+        log('info', '实际体验慢阈值已修改，新的上报按新阈值判断')
+      }
     } catch (error) {
       log('error', `应用插件配置失败：${error?.message || error}`)
     }
@@ -5032,6 +6474,12 @@ export default (Plugin) => {
     runtime.writeTimer = 0
     if (runtime.fallbackWriteTimer) clearTimeout(runtime.fallbackWriteTimer)
     runtime.fallbackWriteTimer = 0
+    if (runtime.directWriteTimer) clearTimeout(runtime.directWriteTimer)
+    runtime.directWriteTimer = 0
+    clearCloseTimers()
+    if (runtime.experienceTimer) clearInterval(runtime.experienceTimer)
+    runtime.experienceTimer = 0
+    await stopExperienceServer().catch(() => {})
     // 先行列表是易失的：下次注入/恢复会从 state 重建并重写文件，这里只需清掉定时器
     // 「更新全部 / 重新加载」在 dispose 返回后才把带 updating=true 的快照写回缓存，
     // 延后一拍清理，避免更新按钮永久转圈；被删除或禁用时该调用会安全地无操作。

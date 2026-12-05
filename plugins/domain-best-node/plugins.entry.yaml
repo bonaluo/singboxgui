@@ -2,9 +2,9 @@
 # 同时把 plugin-domain-best-node.js 复制到 GUI 的 data/plugins/ 下。
 - id: domain-best-node
   name: 域名最优节点
-  version: v2.2.0
+  version: v2.4.2
   group: Extensions
-  description: 按完整域名选择「对该站点真实可用且最快」的境外出站节点；先对全部候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。v2.2.0 新增临时映射（证据过期后宽限期内沿用上次节点）与 urltest 先行出站（未算出结果时先走「自动选择」子组），显著缩短首次连接等待。候选范围为规则目标出站组的递归闭包，支持 local 规则集热更新与节点健康分层。
+  description: 按完整域名选择「对该站点真实可用且最快」的出站；先探测域名能否从本机直连，可直连则写入直连规则集并延长缓存（v2.3.0 直连优先），否则再对代理候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。v2.4.2 的实际体验上报提供独立 Chrome 扩展：把页面真实 TTFB/加载耗时上报给插件，直连体验慢会自动暂停直连并转代理，扩展弹窗也可强制当前域名直连/代理/自动。v2.2.0 的临时映射与 urltest 先行出站继续保留，显著缩短首次连接等待。
   tags:
     - 功能扩展
     - 提升体验
@@ -68,6 +68,48 @@
       key: UrltestFallback
       component: Switch
       value: true
+      options: []
+    - id: ID_dbn_directfirst
+      title: 直连优先（国内可直连域名）
+      description: 先探测域名能否从本机直连（收到任意 HTTP 响应即算可直连，含 401/403；407/超时/连接重置除外），可直连就写直连映射并跳过代理节点测速。默认开启；修改后需重启内核注入直连测速用户名与直连规则。
+      key: DirectFirst
+      component: Switch
+      value: true
+      options: []
+    - id: ID_dbn_directttl
+      title: 直连缓存时间（分钟）
+      description: 直连判定结果的缓存周期，默认 1440（24 小时），到期后台重新探测，期间继续沿用直连映射。直连通常比代理节点稳定，建议设置得比普通缓存时间更长。
+      key: DirectCacheTTL
+      component: Input
+      value: "1440"
+      options: []
+    - id: ID_dbn_experience
+      title: 实际体验上报（浏览器扩展）
+      description: 开启后插件在本机启动 127.0.0.1 的 HTTP 服务，供 Chrome 扩展上报页面真实加载耗时；直连体验过慢会自动暂停直连并转代理，也可在扩展弹窗里手动强制直连/代理。默认开启。
+      key: ExperienceEnabled
+      component: Switch
+      value: true
+      options: []
+    - id: ID_dbn_experienceport
+      title: 体验上报端口
+      description: 实际体验上报 HTTP 服务的起始端口，默认 20125；被占用时自动向后尝试 10 个端口。Chrome 扩展会按同一范围自动发现端口。
+      key: ExperiencePort
+      component: Input
+      value: "20125"
+      options: []
+    - id: ID_dbn_experienceslow
+      title: 实际体验慢阈值（毫秒）
+      description: 直连页面 TTFB 超过该值（或加载耗时超过 3 倍）即认为实际体验慢，暂停直连并转代理。默认 800ms；可在浏览器菜单里强制直连覆盖。
+      key: ExperienceSlowMs
+      component: Input
+      value: "800"
+      options: []
+    - id: ID_dbn_experienceblock
+      title: 直连暂停时长（分钟）
+      description: 实际体验慢后暂停直连的时长，默认 360（6 小时）；到期后允许重新尝试直连。浏览器菜单强制代理/直连不受该时长限制。
+      key: ExperienceBlockMinutes
+      component: Input
+      value: "360"
       options: []
     - id: ID_dbn_latconc
       title: 延迟测试并发数

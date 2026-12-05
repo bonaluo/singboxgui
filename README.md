@@ -6,19 +6,25 @@
 
 | 插件 | 版本 | 说明 |
 |---|---|---|
-| [domain-best-node](plugins/domain-best-node/README.md) | v2.2.0 | 域名最优节点：按完整域名为每个站点自动选择最优境外出站节点；首次连接支持临时映射与 urltest 先行出站 |
+| [domain-best-node](plugins/domain-best-node/README.md) | v2.4.2 | 域名最优节点：按完整域名为每个站点自动选择最优出站；支持直连优先、临时映射、urltest 先行出站，以及独立 Chrome 扩展的实际体验上报/手动覆盖 |
 
 ## 目录约定
 
 ```
 singboxgui/
-└─ plugins/
-   └─ <插件id>/
-      ├─ README.md                 # 插件文档
-      ├─ CHANGELOG.md              # 变更记录
-      ├─ plugin-<插件id>.js        # 插件源码（复制到 GUI 的 data/plugins/）
-      └─ plugins.entry.yaml        # 追加到 GUI 的 data/plugins.yaml 的条目
+├─ plugins/
+│  └─ domain-best-node/
+│     ├─ README.md
+│     ├─ CHANGELOG.md
+│     ├─ plugin-domain-best-node.js
+│     ├─ plugins.entry.yaml
+│     └─ tests/
+└─ browser-extension/              # 共享浏览器侧（多个插件可接入）
+   ├─ README.md
+   └─ network-experience.user.js
 ```
+
+浏览器脚本放在顶层 `browser-extension/`，作为插件体系的**共享网络体验代理**，不隶属某一个插件；它是独立文件，不写入 sing-box 插件源码，也不随插件加载。每个插件自己实现 `/report`、`/state`、`/override` 接口，脚本在 `TARGETS` 里追加目标即可。
 
 ## 安装方式
 

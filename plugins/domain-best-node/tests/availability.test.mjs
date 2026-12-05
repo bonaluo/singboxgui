@@ -47,6 +47,21 @@ const EXPORTED = [
   'prepareInjection',
   'reconstructRuntimeFromConfig',
   'loadState',
+  'probeDirect',
+  'applyDirectResult',
+  'demoteDirectEntry',
+  'applyDirectMapping',
+  'buildDirectContent',
+  'writeDirectFile',
+  'invalidateDirectEntries',
+  'directTestUser',
+  'sweep',
+  'coreConfigHasInjection',
+  'handleExperienceReport',
+  'setDomainOverride',
+  'applyManualDirect',
+  'experienceStateFor',
+  'experienceRequestHandler',
 ]
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -99,6 +114,7 @@ function createHarness({ proxies = {}, download } = {}) {
     sampleID: () => `test-${++sampleSeq}`,
     deepClone: (value) => structuredClone(value),
     AbsolutePath: (value) => value,
+    base64Decode: (value) => Buffer.from(String(value || ''), 'base64').toString('utf8'),
     sleep,
     asyncPool: makeAsyncPool(),
     async Download(url, target, headers, onProgress) {
@@ -166,6 +182,8 @@ function createHarness({ proxies = {}, download } = {}) {
     name: '域名最优节点',
     status: 0,
     MetricType: 'Quality',
+    // 老用例默认走代理节点路径；直连优先用例自行打开
+    DirectFirst: false,
   }
 
   const source = fs
@@ -186,9 +204,17 @@ function createHarness({ proxies = {}, download } = {}) {
     if (internals.runtime.saveTimer) clearTimeout(internals.runtime.saveTimer)
     if (internals.runtime.writeTimer) clearTimeout(internals.runtime.writeTimer)
     if (internals.runtime.fallbackWriteTimer) clearTimeout(internals.runtime.fallbackWriteTimer)
+    if (internals.runtime.directWriteTimer) clearTimeout(internals.runtime.directWriteTimer)
+    if (internals.runtime.closeTimers) {
+      for (const timer of internals.runtime.closeTimers.values()) clearTimeout(timer)
+      internals.runtime.closeTimers.clear()
+    }
+    if (internals.runtime.experienceTimer) clearInterval(internals.runtime.experienceTimer)
     internals.runtime.saveTimer = 0
     internals.runtime.writeTimer = 0
     internals.runtime.fallbackWriteTimer = 0
+    internals.runtime.directWriteTimer = 0
+    internals.runtime.experienceTimer = 0
   }
 
   return { hooks, internals, Plugins, Plugin, files, setProxies, closeTimers }
@@ -1422,4 +1448,633 @@ test('reconstructRuntimeFromConfig：同时恢复节点槽位与先行槽位', a
   assert.deepEqual(internals.runtime.fallbackSlots, { '🎈 自动选择': 0 })
   assert.equal(internals.runtime.fallbackInjected, true)
   assert.equal(internals.runtime.testPort, 20124)
+})
+
+// ---------------------------------------------------------------------------
+// v2.3.0 直连优先
+// ---------------------------------------------------------------------------
+
+test('probeDirect：任意 HTTP 响应都算可直连，407/超时才失败', async () => {
+  const cases = [
+    { status: 200, ok: true },
+    { status: 401, ok: true },
+    { status: 403, ok: true },
+    { status: 500, ok: true },
+    { status: 407, ok: false },
+    { status: 0, ok: false },
+  ]
+  for (const item of cases) {
+    const { internals, closeTimers } = createHarness({
+      download: async ({ options }) => {
+        assert.ok(String(options?.Proxy || '').includes('daoud'))
+        return { status: item.status, bytes: item.status ? 1024 : 0 }
+      },
+    })
+    const { runtime } = internals
+    runtime.testPort = 20124
+    runtime.prefix = 'dao'
+    runtime.requireAuth = true
+    runtime.authPass = 'test-pass'
+    runtime.directUserAvailable = true
+    try {
+      const result = await internals.probeDirect('https://direct.test/', internals.readConfig())
+      assert.equal(result.ok, item.ok, `HTTP ${item.status}`)
+    } finally {
+      closeTimers()
+    }
+  }
+})
+
+test('computeJob：直连成功时跳过代理节点测速并写入直连规则集', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A', 'B'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+    B: { type: 'vmess', __slot: 1 },
+  }
+  const calls = []
+  const { internals, closeTimers, setProxies, Plugin, files } = createHarness({
+    proxies,
+    download: async ({ url, node, options }) => {
+      if (url.includes('gstatic.com')) return { status: 204 }
+      const proxy = String(options?.Proxy || '')
+      calls.push({ node, proxy })
+      if (proxy.includes('daoud')) return { status: 403, bytes: 1024 }
+      return { status: 200, bytes: 2 * 1024 }
+    },
+  })
+  Plugin.DirectFirst = true
+  Plugin.DirectCacheTTL = '180'
+  setProxies(proxies)
+  const { runtime, state } = internals
+  runtime.loaded = true
+  runtime.injected = true
+  runtime.disposed = false
+  runtime.stopRequested = false
+  runtime.prefix = 'dao'
+  runtime.requireAuth = true
+  runtime.authPass = 'test-pass'
+  runtime.testPort = 20124
+  runtime.slots = { A: 0, B: 1 }
+  runtime.slotNodes = { 0: 'A', 1: 'B' }
+  runtime.slotDomains = {}
+  runtime.directInjected = true
+  runtime.directUser = 'daoud'
+  runtime.directUserAvailable = true
+  runtime.directDomains = []
+  runtime.lastDirectWritten = ''
+  state.domains = {}
+  state.nodeHealth = {}
+  state.nodeStats = {}
+
+  try {
+    await internals.computeJob({
+      domain: 'direct.test',
+      scope: scopeOf('🚀 节点选择'),
+      force: true,
+    })
+    const entry = state.domains['direct.test']
+    assert.ok(entry)
+    assert.equal(entry.mode, 'direct')
+    assert.equal(entry.chosen, 'direct')
+    assert.equal(entry.status, 'active')
+    assert.equal(entry.directEvidence.status, 403)
+    assert.ok(entry.directEvidence.expiresAt - Date.now() > 170 * 60 * 1000)
+    assert.equal(calls.filter((item) => item.proxy.includes('daoud')).length, 1)
+    assert.equal(calls.filter((item) => !item.proxy.includes('daoud')).length, 0, '直连成功后不应再探测代理节点')
+    assert.ok(runtime.directDomains.includes('direct.test'))
+
+    await internals.writeDirectFile(true)
+    const directFile = files.get('data/third/domain-best-node/rulesets/rs-direct.json')
+    assert.ok(directFile)
+    assert.ok(JSON.parse(directFile).rules[0].domain.includes('direct.test'))
+    const nodeFiles = [...files.entries()].filter(([file]) => /\/rs-\d+\.json$/.test(file))
+    assert.ok(nodeFiles.every(([, content]) => !content.includes('direct.test')))
+  } finally {
+    closeTimers()
+  }
+})
+
+test('computeJob：直连失败后继续代理节点优化', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+  }
+  const calls = []
+  const { internals, closeTimers, setProxies, Plugin } = createHarness({
+    proxies,
+    download: async ({ url, node, headers, options }) => {
+      if (url.includes('gstatic.com')) return { status: 204 }
+      const proxy = String(options?.Proxy || '')
+      calls.push({ node, proxy })
+      if (proxy.includes('daoud')) return { status: 0, bytes: 0 }
+      const range = String(headers?.Range || '')
+      if (range.includes('bytes=0-2047')) return { status: 200, bytes: 2 * 1024 }
+      return { status: 200, bytes: 100 * 1024 }
+    },
+  })
+  Plugin.DirectFirst = true
+  Plugin.MetricType = 'Balanced'
+  setProxies(proxies)
+  const { runtime, state } = internals
+  runtime.loaded = true
+  runtime.injected = true
+  runtime.disposed = false
+  runtime.stopRequested = false
+  runtime.prefix = 'dao'
+  runtime.requireAuth = true
+  runtime.authPass = 'test-pass'
+  runtime.testPort = 20124
+  runtime.slots = { A: 0 }
+  runtime.slotNodes = { 0: 'A' }
+  runtime.slotDomains = {}
+  runtime.directInjected = true
+  runtime.directUser = 'daoud'
+  runtime.directUserAvailable = true
+  runtime.directDomains = []
+  state.domains = {}
+  state.nodeHealth = {}
+  state.nodeStats = {}
+
+  try {
+    await internals.computeJob({
+      domain: 'fallback.test',
+      scope: scopeOf('🚀 节点选择', ['A', '🚀 节点选择']),
+      force: true,
+    })
+    const entry = state.domains['fallback.test']
+    assert.ok(entry)
+    assert.equal(entry.mode, 'proxy')
+    assert.equal(entry.chosen, 'A')
+    assert.equal(entry.directEvidence || null, null)
+    assert.ok(calls.some((item) => item.proxy.includes('daoud')))
+    assert.ok(calls.some((item) => !item.proxy.includes('daoud')))
+  } finally {
+    closeTimers()
+  }
+})
+
+test('validateCachedEntries：直连条目按自身证据校验，不受代理闭包限制', () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+  }
+  const { internals, Plugin, closeTimers } = createHarness({ proxies })
+  Plugin.DirectFirst = true
+  Plugin.ProvisionalTTL = '60'
+  const { state, runtime } = internals
+  runtime.slots = { A: 0 }
+  runtime.slotNodes = { 0: 'A' }
+  runtime.slotDomains = { 0: [] }
+  runtime.directInjected = true
+  const now = Date.now()
+  state.domains = {
+    'fresh.test': {
+      domain: 'fresh.test',
+      status: 'active',
+      mode: 'direct',
+      chosen: 'direct',
+      metric: 'Quality',
+      scope: scopeOf('🚀 节点选择'),
+      directEvidence: { class: 'ok', status: 200, at: now, expiresAt: now + 10 * 60 * 1000 },
+      expiresAt: now + 10 * 60 * 1000,
+    },
+    'grace.test': {
+      domain: 'grace.test',
+      status: 'active',
+      mode: 'direct',
+      chosen: 'direct',
+      metric: 'Quality',
+      scope: scopeOf('🚀 节点选择'),
+      directEvidence: { class: 'ok', status: 200, at: now - 20 * 60 * 1000, expiresAt: now - 10 * 60 * 1000 },
+      expiresAt: now - 10 * 60 * 1000,
+    },
+    'expired.test': {
+      domain: 'expired.test',
+      status: 'active',
+      mode: 'direct',
+      chosen: 'direct',
+      metric: 'Quality',
+      scope: scopeOf('🚀 节点选择'),
+      directEvidence: { class: 'ok', status: 200, at: now - 3 * 60 * 60 * 1000, expiresAt: now - 2 * 60 * 60 * 1000 },
+      expiresAt: now - 2 * 60 * 60 * 1000,
+    },
+  }
+  const config = {
+    outbounds: [
+      { tag: '🚀 节点选择', type: 'selector', outbounds: ['A'] },
+      { tag: 'A', type: 'vmess', server: 'example.com', server_port: 443 },
+    ],
+    route: { rules: [], rule_set: [], final: '🚀 节点选择' },
+  }
+  try {
+    const result = internals.validateCachedEntries(config, { directAvailable: true })
+    assert.ok(!result.dropped.includes('fresh.test'))
+    assert.ok(!result.dropped.includes('grace.test'))
+    assert.ok(result.dropped.includes('expired.test'))
+    assert.equal(state.domains['fresh.test'].status, 'active')
+    assert.equal(state.domains['fresh.test'].chosen, 'direct')
+    assert.equal(state.domains['grace.test'].status, 'active')
+    assert.equal(state.domains['expired.test'].status, 'stale')
+    assert.equal(state.domains['expired.test'].chosen, null)
+    assert.equal(state.domains['expired.test'].mode, 'proxy')
+    assert.equal(state.domains['expired.test'].directEvidence, null)
+  } finally {
+    closeTimers()
+  }
+})
+
+test('prepareInjection：直连优先注入直连用户名、规则集与路由，且排在节点规则之前', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'Selector', all: ['A'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+  }
+  const { internals, setProxies, Plugin, files, closeTimers } = createHarness({ proxies })
+  setProxies(proxies)
+  Plugin.DirectFirst = true
+  Plugin.DirectCacheTTL = '120'
+  const { state, runtime } = internals
+  const now = Date.now()
+  state.domains = {
+    'direct.test': {
+      domain: 'direct.test',
+      status: 'active',
+      mode: 'direct',
+      chosen: 'direct',
+      metric: 'Quality',
+      scope: scopeOf('🚀 节点选择'),
+      directEvidence: { class: 'ok', status: 200, at: now, expiresAt: now + 60 * 60 * 1000 },
+      expiresAt: now + 60 * 60 * 1000,
+    },
+  }
+  runtime.slots = {}
+  const config = {
+    outbounds: [
+      { tag: '🚀 节点选择', type: 'selector', outbounds: ['A'] },
+      { tag: 'A', type: 'vmess', server: 'example.com', server_port: 443 },
+      { tag: 'direct', type: 'direct' },
+    ],
+    inbounds: [],
+    route: { rules: [], rule_set: [], final: '🚀 节点选择' },
+  }
+  try {
+    const result = await internals.prepareInjection(config, null)
+    const inbound = result.inbounds.find((item) => item.tag === 'dao-test-in')
+    assert.ok(inbound)
+    assert.ok(inbound.users.some((user) => user.username === 'daoud'))
+    assert.ok(inbound.users.some((user) => user.username === 'daou0'))
+    assert.ok(
+      result.route.rules.some(
+        (rule) => rule.auth_user === 'daoud' && rule.outbound === 'direct',
+      ),
+    )
+    const directRule = result.route.rules.find(
+      (rule) => Array.isArray(rule.rule_set) && rule.rule_set[0] === 'dao-rs-direct',
+    )
+    assert.ok(directRule)
+    assert.equal(directRule.outbound, 'direct')
+    assert.equal(directRule.clash_mode, 'rule')
+    assert.equal(directRule.network, 'tcp')
+    const tags = result.route.rules.map((rule) => (rule.rule_set || [])[0]).filter(Boolean)
+    assert.ok(tags.indexOf('dao-rs-direct') < tags.findIndex((tag) => /-rs-\d+$/.test(tag)))
+    assert.ok(result.route.rule_set.some((item) => item.tag === 'dao-rs-direct'))
+
+    const directFile = files.get('data/third/domain-best-node/rulesets/rs-direct.json')
+    assert.ok(directFile)
+    assert.ok(JSON.parse(directFile).rules[0].domain.includes('direct.test'))
+    assert.equal(runtime.directInjected, true)
+    assert.equal(runtime.directUser, 'daoud')
+    assert.equal(runtime.directUserAvailable, true)
+    const nodeFile = files.get('data/third/domain-best-node/rulesets/rs-0.json')
+    assert.ok(nodeFile)
+    assert.ok(!nodeFile.includes('direct.test'))
+  } finally {
+    closeTimers()
+  }
+})
+
+test('reconstructRuntimeFromConfig：恢复直连规则集、直连用户名与直连域名', async () => {
+  const { internals, files, closeTimers, Plugin } = createHarness()
+  Plugin.DirectFirst = true
+  const { state, runtime } = internals
+  const now = Date.now()
+  state.domains = {
+    'direct.test': {
+      domain: 'direct.test',
+      status: 'active',
+      mode: 'direct',
+      chosen: 'direct',
+      metric: 'Quality',
+      scope: scopeOf('🚀 节点选择'),
+      directEvidence: { class: 'ok', status: 200, at: now, expiresAt: now + 60 * 60 * 1000 },
+      expiresAt: now + 60 * 60 * 1000,
+    },
+  }
+  const config = {
+    outbounds: [
+      { tag: '🚀 节点选择', type: 'selector', outbounds: ['A'] },
+      { tag: 'A', type: 'vmess', server: 'example.com', server_port: 443 },
+      { tag: 'direct', type: 'direct' },
+    ],
+    inbounds: [
+      {
+        type: 'mixed',
+        tag: 'dao-test-in',
+        listen: '127.0.0.1',
+        listen_port: 20124,
+        users: [
+          { username: 'daou0', password: 'p' },
+          { username: 'daoud', password: 'p' },
+        ],
+      },
+    ],
+    route: {
+      rules: [
+        { action: 'route', auth_user: 'daou0', outbound: 'A' },
+        { action: 'route', auth_user: 'daoud', outbound: 'direct' },
+        { action: 'route', clash_mode: 'rule', rule_set: ['dao-rs-direct'], outbound: 'direct' },
+        { action: 'route', clash_mode: 'rule', rule_set: ['dao-rs-0'], outbound: 'A' },
+      ],
+      rule_set: [],
+    },
+  }
+  files.set('data/sing-box/config.json', JSON.stringify(config))
+  try {
+    const ok = await internals.reconstructRuntimeFromConfig()
+    assert.equal(ok, true)
+    assert.equal(runtime.directInjected, true)
+    assert.equal(runtime.directUserAvailable, true)
+    assert.equal(runtime.directUser, 'daoud')
+    assert.ok(runtime.directDomains.includes('direct.test'))
+    const directFile = files.get('data/third/domain-best-node/rulesets/rs-direct.json')
+    assert.ok(directFile)
+    assert.ok(JSON.parse(directFile).rules[0].domain.includes('direct.test'))
+  } finally {
+    closeTimers()
+  }
+})
+
+test('coreConfigHasInjection：直连优先开启时要求直连用户名、auth 路由与直连规则同时存在', async () => {
+  const { internals, files, Plugin } = createHarness()
+  Plugin.DirectFirst = true
+  const base = {
+    outbounds: [{ type: 'selector', tag: '🚀 节点选择', outbounds: ['A'] }],
+    inbounds: [
+      {
+        type: 'mixed',
+        tag: 'dao-test-in',
+        listen: '127.0.0.1',
+        listen_port: 20124,
+        users: [
+          { username: 'daou0', password: 'p' },
+          { username: 'daoud', password: 'p' },
+        ],
+      },
+    ],
+    route: {
+      rules: [
+        { action: 'route', auth_user: 'daoud', outbound: 'direct' },
+        { action: 'route', clash_mode: 'rule', rule_set: ['dao-rs-direct'], outbound: 'direct' },
+      ],
+      rule_set: [],
+    },
+  }
+  files.set('data/sing-box/config.json', JSON.stringify(base))
+  assert.equal(await internals.coreConfigHasInjection(), true)
+
+  const noAuth = structuredClone(base)
+  noAuth.route.rules = noAuth.route.rules.filter((rule) => rule.auth_user !== 'daoud')
+  files.set('data/sing-box/config.json', JSON.stringify(noAuth))
+  assert.equal(await internals.coreConfigHasInjection(), false, '缺少 auth_user=direct 时必须判定未注入')
+
+  const noUser = structuredClone(base)
+  noUser.inbounds[0].users = noUser.inbounds[0].users.filter((user) => user.username !== 'daoud')
+  files.set('data/sing-box/config.json', JSON.stringify(noUser))
+  assert.equal(await internals.coreConfigHasInjection(), false, '缺少直连用户名时必须判定未注入')
+
+  const noRule = structuredClone(base)
+  noRule.route.rules = noRule.route.rules.filter((rule) => (rule.rule_set || [])[0] !== 'dao-rs-direct')
+  files.set('data/sing-box/config.json', JSON.stringify(noRule))
+  assert.equal(await internals.coreConfigHasInjection(), false, '缺少直连规则集时必须判定未注入')
+
+  Plugin.DirectFirst = false
+  files.set('data/sing-box/config.json', JSON.stringify(noUser))
+  assert.equal(await internals.coreConfigHasInjection(), true, '关闭直连优先时不要求直连注入')
+})
+
+// ---------------------------------------------------------------------------
+// v2.4.0 实际体验上报 / 浏览器菜单覆盖
+// ---------------------------------------------------------------------------
+
+const experienceHarness = () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+  }
+  const harness = createHarness({ proxies })
+  harness.setProxies(proxies)
+  harness.Plugin.ExperienceEnabled = true
+  harness.Plugin.ExperienceSlowMs = '800'
+  const { runtime, state } = harness.internals
+  runtime.loaded = true
+  runtime.injected = true
+  runtime.testPort = 20124
+  runtime.prefix = 'dao'
+  runtime.requireAuth = true
+  runtime.authPass = 'test-pass'
+  runtime.slots = { A: 0 }
+  runtime.slotNodes = { 0: 'A' }
+  runtime.slotDomains = { 0: [] }
+  runtime.directInjected = true
+  runtime.directUserAvailable = true
+  runtime.directDomains = []
+  state.experience = {}
+  state.overrides = {}
+  return harness
+}
+
+const directEntryOf = (domain, now = Date.now()) => ({
+  domain,
+  status: 'active',
+  mode: 'direct',
+  chosen: 'direct',
+  metric: 'Quality',
+  scope: {},
+  directEvidence: { class: 'ok', status: 200, at: now, expiresAt: now + 86400000 },
+  expiresAt: now + 86400000,
+})
+
+test('handleExperienceReport：直连实际体验慢 → 暂停直连并清空直连映射', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  const now = Date.now()
+  state.domains = { 'slow.example.com': directEntryOf('slow.example.com', now) }
+  runtime.directDomains = ['slow.example.com']
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'slow.example.com',
+      nav: { ttfbMs: 1500, loadMs: 4000 },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.action, 'demoted')
+    const entry = state.domains['slow.example.com']
+    assert.equal(entry.mode, 'proxy')
+    assert.equal(entry.chosen, null)
+    assert.equal(entry.status, 'pending')
+    assert.ok(state.experience['slow.example.com'].blockDirectUntil > now)
+    assert.ok(!runtime.directDomains.includes('slow.example.com'))
+    assert.ok(!internals.buildDirectContent().includes('slow.example.com'))
+  } finally {
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：直连体验正常时保留映射', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  state.domains = { 'fast.example.com': directEntryOf('fast.example.com') }
+  runtime.directDomains = ['fast.example.com']
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'fast.example.com',
+      nav: { ttfbMs: 100, loadMs: 500 },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.action, 'recorded')
+    assert.equal(state.domains['fast.example.com'].mode, 'direct')
+    assert.ok(runtime.directDomains.includes('fast.example.com'))
+    assert.equal(state.experience['fast.example.com'].ttfbMs, 100)
+    assert.equal(Number(state.experience['fast.example.com'].blockDirectUntil) || 0, 0)
+  } finally {
+    closeTimers()
+  }
+})
+
+test('setDomainOverride：强制代理撤销直连，强制直连写入手动直连证据', () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  state.domains = { 'slow.example.com': directEntryOf('slow.example.com') }
+  runtime.directDomains = ['slow.example.com']
+  try {
+    const proxyResult = internals.setDomainOverride('slow.example.com', 'proxy')
+    assert.equal(proxyResult.ok, true)
+    assert.equal(state.overrides['slow.example.com'], 'proxy')
+    assert.equal(state.domains['slow.example.com'].mode, 'proxy')
+    assert.equal(state.domains['slow.example.com'].chosen, null)
+    assert.ok(!runtime.directDomains.includes('slow.example.com'))
+    assert.ok(!internals.buildDirectContent().includes('slow.example.com'))
+
+    const directResult = internals.setDomainOverride('force.example.com', 'direct')
+    assert.equal(directResult.ok, true)
+    assert.equal(state.overrides['force.example.com'], 'direct')
+    assert.equal(state.domains['force.example.com'].mode, 'direct')
+    assert.equal(state.domains['force.example.com'].chosen, 'direct')
+    assert.equal(state.domains['force.example.com'].directEvidence.source, 'manual_override')
+    assert.ok(runtime.directDomains.includes('force.example.com'))
+    assert.ok(internals.buildDirectContent().includes('force.example.com'))
+
+    internals.setDomainOverride('force.example.com', 'auto')
+    assert.equal(state.overrides['force.example.com'], undefined)
+  } finally {
+    closeTimers()
+  }
+})
+
+test('experienceRequestHandler：鉴权、上报与状态查询', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const makeRes = () => ({
+    code: 0,
+    headers: null,
+    body: '',
+    end(code, headers, body) {
+      this.code = code
+      this.headers = headers
+      this.body = body
+    },
+  })
+  const reportBody = Buffer.from(
+    JSON.stringify({ domain: 'exp.example.com', nav: { ttfbMs: 120, loadMs: 700 }, resources: { count: 3, bytes: 1000 } }),
+  ).toString('base64')
+  try {
+    const unauthorized = makeRes()
+    await internals.experienceRequestHandler(
+      { method: 'POST', url: '/report', headers: {}, body: reportBody },
+      unauthorized,
+    )
+    assert.equal(unauthorized.code, 401)
+
+    const preflight = makeRes()
+    await internals.experienceRequestHandler({ method: 'OPTIONS', url: '/report', headers: {} }, preflight)
+    assert.equal(preflight.code, 204)
+
+    const report = makeRes()
+    await internals.experienceRequestHandler(
+      {
+        method: 'POST',
+        url: '/report',
+        headers: { 'x-dao-token': 'dao-experience-v1' },
+        body: reportBody,
+      },
+      report,
+    )
+    assert.equal(report.code, 200)
+    const reportJson = JSON.parse(report.body)
+    assert.equal(reportJson.ok, true)
+    assert.equal(reportJson.experience.ttfbMs, 120)
+
+    const stateRes = makeRes()
+    await internals.experienceRequestHandler(
+      {
+        method: 'GET',
+        url: '/state?domain=exp.example.com',
+        headers: { 'x-dao-token': 'dao-experience-v1' },
+      },
+      stateRes,
+    )
+    assert.equal(stateRes.code, 200)
+    assert.equal(JSON.parse(stateRes.body).domain, 'exp.example.com')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：按实际连接链路归因，旧代理连接的慢体验不撤销直连映射', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  state.domains = { 'stale.example.com': directEntryOf('stale.example.com') }
+  runtime.directDomains = ['stale.example.com']
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              id: 'c1',
+              metadata: { host: 'stale.example.com' },
+              chains: ['🇯🇵 JP日本-1', '🚀 节点选择'],
+              rule: 'domain_suffix=stale.example.com => route(🚀 节点选择)',
+              start: '2026-12-06T02:29:22+08:00',
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'stale.example.com',
+      nav: { ttfbMs: 5000, loadMs: 8000 },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(state.domains['stale.example.com'].mode, 'direct', '旧代理连接不能把慢体验算到直连上')
+    assert.equal(state.experience['stale.example.com'].actualRoute, 'proxy')
+    assert.equal(state.experience['stale.example.com'].route, 'proxy')
+    assert.ok(!state.experience['stale.example.com'].blockDirectUntil)
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
 })

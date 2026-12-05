@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>GUI.for.SingBox 网络体验</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="header">
+      <strong>GUI.for.SingBox · 网络体验</strong>
+      <span id="targetStatus" class="muted">检测中…</span>
+    </div>
+    <div class="row">
+      <input id="domain" placeholder="域名，例如 hanime1.me" autocomplete="off" spellcheck="false" />
+      <button id="refreshState" class="plain">查询</button>
+    </div>
+    <div id="failedHint" class="hint" hidden></div>
+    <div class="buttons">
+      <button data-mode="direct">强制直连</button>
+      <button data-mode="proxy">强制代理</button>
+      <button data-mode="auto">恢复自动</button>
+    </div>
+    <pre id="stateBox" class="state">输入域名后点击查询</pre>
+    <div class="footer muted">
+      网站加载失败时工具栏弹窗仍可用；会自动填入本标签页上次失败的域名。
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>
