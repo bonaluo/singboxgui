@@ -12,7 +12,7 @@
     "type": "Http",
     "url": "https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins/domain-best-node/plugin-domain-best-node.js",
     "path": "data/plugins/plugin-domain-best-node.js",
-    "hash": "62c319745245c99139ceb476ab26b7eaf8adafae7363fe0848df5d15a4da3ca3",
+    "hash": "ec0e2dedb40ff49a5a71c203b2aeb56fb7d4d0ff10d9d511ecc95a36ab752905",
     "triggers": [
       "on::manual",
       "on::ready",
