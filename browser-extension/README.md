@@ -185,7 +185,7 @@ curl -X POST "http://127.0.0.1:20125/override" \
 
 ## 版本
 
-- Chrome 扩展：`v1.4.0`
+- Chrome 扩展：`v1.4.1`
 - 首个接入插件：`plugin-domain-best-node v2.5.0+`
 - 兼容：插件 v2.4.3 及更早版本没有 `/page`，扩展会自动回退为逐域名 `/state`（本页列表仍可用，但没有实时实际节点与映射状态）；v2.5.0 之前没有 `net`/`sampleUrl` 字段，扩展仍按旧格式上报。
 
