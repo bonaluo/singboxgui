@@ -1,0 +1,344 @@
+:root {
+  color-scheme: light dark;
+  --font:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "SF Mono", Consolas, "Liberation Mono", monospace;
+
+  --bg: #f1f3f5;
+  --surface: #fdfdfe;
+  --surface-2: #f6f7f9;
+  --text: #191c22;
+  --text-2: #596273;
+  --text-3: #656e7d;
+  --line: rgba(25, 28, 34, 0.09);
+  --line-strong: rgba(25, 28, 34, 0.16);
+  --shadow: 0 1px 2px rgba(25, 28, 34, 0.05);
+  --direct: #0f7a4a;
+  --direct-soft: rgba(15, 122, 74, 0.1);
+  --proxy: #2557c7;
+  --proxy-soft: rgba(37, 87, 199, 0.1);
+  --danger: #b42318;
+  --danger-soft: rgba(180, 35, 24, 0.09);
+  --warn: #92540b;
+  --warn-soft: rgba(146, 84, 11, 0.1);
+  --focus: #2557c7;
+  --radius: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171c;
+    --surface: #1c1f26;
+    --surface-2: #22262e;
+    --text: #e9ecf1;
+    --text-2: #a3abba;
+    --text-3: #8b95a5;
+    --line: rgba(233, 236, 241, 0.09);
+    --line-strong: rgba(233, 236, 241, 0.18);
+    --shadow: none;
+    --direct: #4ade80;
+    --direct-soft: rgba(74, 222, 128, 0.12);
+    --proxy: #7aa2ff;
+    --proxy-soft: rgba(122, 162, 255, 0.13);
+    --danger: #ff8a80;
+    --danger-soft: rgba(255, 138, 128, 0.12);
+    --warn: #f5b95b;
+    --warn-soft: rgba(245, 185, 91, 0.12);
+    --focus: #7aa2ff;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+}
+
+body {
+  width: 288px;
+  padding: 12px 12px 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--font);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---------- 顶部状态 ---------- */
+
+.app-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 10px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.brand-mark {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+
+.brand-mark circle {
+  fill: currentColor;
+  stroke: none;
+}
+
+.service {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.service:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.service:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.service-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.service[data-state="online"] .service-dot {
+  background: var(--direct);
+  box-shadow: 0 0 0 3px var(--direct-soft);
+}
+
+.service[data-state="offline"] .service-dot {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+}
+
+/* ---------- 当前页面 ---------- */
+
+.page-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.page-label {
+  flex: none;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.page-host {
+  min-width: 0;
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 加载失败逃生口 ---------- */
+
+.failed {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+}
+
+.failed-text {
+  margin: 0 0 8px;
+  line-height: 1.55;
+}
+
+.quick {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.quick-btn {
+  height: 28px;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  opacity: 0.85;
+  cursor: pointer;
+}
+
+.quick-btn:hover {
+  opacity: 1;
+}
+
+.quick-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.quick-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ---------- 菜单 ---------- */
+
+.menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu-item:hover {
+  background: var(--surface-2);
+}
+
+.menu-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.menu-icon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--proxy-soft);
+  color: var(--proxy);
+}
+
+.menu-icon svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.menu-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.menu-text b {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.menu-text small {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chevron {
+  margin-left: auto;
+  color: var(--text-3);
+  font-size: 16px;
+  line-height: 1;
+}
+
+/* ---------- 提示与页脚 ---------- */
+
+.notice {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.notice[data-tone="ok"] {
+  background: var(--direct-soft);
+  color: var(--direct);
+}
+
+.notice[data-tone="err"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.notice[hidden] {
+  display: none;
+}
+
+.app-foot {
+  margin-top: 10px;
+  padding: 0 2px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

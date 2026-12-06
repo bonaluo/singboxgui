@@ -14,9 +14,10 @@ const portCache = new Map()
 const errorStore = chrome.storage.session || chrome.storage.local
 // 单个端口的探测上限：端口被占用但不响应时不能拖住整个探测
 const PROBE_TIMEOUT_MS = 800
-// 批量/逐域查询上限：插件或 Clash API 卡住时，弹窗仍能回退到域名列表
+// 批量/逐域查询上限：插件或 Clash API 卡住时，界面仍能回退到域名列表
 const PAGE_TIMEOUT_MS = 4000
 const STATE_TIMEOUT_MS = 2500
+const OVERRIDE_TIMEOUT_MS = 8000
 const PAGE_DOMAINS_TIMEOUT_MS = 1500
 
 async function request(target, method, url, data, timeoutMs = 0) {
@@ -110,11 +111,13 @@ async function forwardOverride(domain, mode) {
   const results = []
   for (const { target, port } of targets) {
     try {
-      const res = await request(target, 'POST', `http://127.0.0.1:${port}/override`, { domain, mode })
+      const res = await request(target, 'POST', `http://127.0.0.1:${port}/override`, { domain, mode }, OVERRIDE_TIMEOUT_MS)
+      const ok = res.ok && res.json?.ok !== false
       results.push({
         target: target.name,
-        ok: res.ok && res.json?.ok !== false,
+        ok,
         status: res.status,
+        error: ok ? '' : res.json?.error || '',
         result: res.json,
       })
       if (!res.ok) portCache.delete(target.name)
@@ -138,6 +141,8 @@ async function forwardState(domain) {
         target,
         'GET',
         `http://127.0.0.1:${port}/state?domain=${encodeURIComponent(domain)}`,
+        null,
+        STATE_TIMEOUT_MS,
       )
       results.push({ target: target.name, ok: res.ok, status: res.status, result: res.json })
       if (!res.ok) portCache.delete(target.name)
@@ -281,9 +286,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'page':
         return forwardPage(message.domains)
       case 'pageDomains':
-        return pageDomainsForTab(message.tabId)
+        // 调用方带 tabId 时用它；页面内完整面板没有 tabId，用发送者所在的标签页
+        return pageDomainsForTab(message.tabId ?? sender.tab?.id)
       case 'targets':
         return forwardTargets()
+      case 'openOptions':
+        try {
+          chrome.runtime.openOptionsPage()
+        } catch {}
+        return { ok: true }
       default:
         return { ok: false, error: 'unknown-message' }
     }
@@ -294,9 +305,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true
 })
 
-// 记录主文档加载失败的域名：即使页面停在错误页，popup 仍可用它切换代理
+// 记录主文档加载失败的域名：即使页面停在错误页，扩展菜单仍可用它切换代理
 chrome.webNavigation.onErrorOccurred.addListener((details) => {
   if (details.frameId !== 0) return
+  // 用户主动停止/导航被新页面取代时会报 ERR_ABORTED，不是真正的加载失败
+  if (/ERR_ABORTED/.test(details.error || '')) return
   try {
     const url = new URL(details.url)
     if (!/^https?:$/.test(url.protocol)) return
@@ -311,9 +324,8 @@ chrome.webNavigation.onErrorOccurred.addListener((details) => {
   } catch {}
 })
 
-// 成功加载真实页面后清除失败记录；错误页本身的 onCommitted 不清除
+// 成功提交任意顶层导航后清除失败记录；失败页本身不会触发 onCommitted
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0) return
-  if (!/^https?:/i.test(details.url || '')) return
   errorStore.remove(`failed:${details.tabId}`)
 })

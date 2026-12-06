@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>网络体验 · 设置</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="head">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="4" cy="10" r="2.1" />
+            <path d="M6.2 10h3.3M9.6 10l3.5-4.8M9.6 10l3.5 4.8" />
+            <circle cx="15" cy="5.2" r="1.9" />
+            <circle cx="15" cy="14.8" r="1.9" />
+          </svg>
+          <span>网络体验 · 设置</span>
+        </div>
+        <p class="sub">设置会自动保存，并立即应用到已打开的网页。</p>
+      </header>
+
+      <section class="card">
+        <div class="row">
+          <div class="row-text">
+            <b>允许网页吸附</b>
+            <p>
+              在网页视口边缘显示悬浮条，鼠标悬浮时向页面内侧滑出路由按钮，移开后自动收起。
+              关闭后网页上不再出现悬浮条；完整面板仍可从扩展图标菜单打开。
+            </p>
+          </div>
+          <label class="switch">
+            <input id="enabled" type="checkbox" aria-label="允许网页吸附" />
+            <span class="track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <div class="row">
+          <div class="row-text">
+            <b>吸附位置</b>
+            <p>也可以在网页上直接拖动悬浮条到另一侧，位置会自动记住。默认右侧。</p>
+          </div>
+          <div class="seg" role="group" aria-label="吸附位置">
+            <button type="button" data-side="right" aria-pressed="true">右侧</button>
+            <button type="button" data-side="left" aria-pressed="false">左侧</button>
+          </div>
+        </div>
+      </section>
+
+      <p class="foot">提示：悬浮条上的「完整面板」会打开域名查询、路由详情与本页域名总览。</p>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>

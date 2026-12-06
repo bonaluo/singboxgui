@@ -6,7 +6,7 @@
 
 | 插件 | 版本 | 说明 |
 |---|---|---|
-| [plugin-domain-best-node](plugins/domain-best-node/README.md) | v2.4.4 | 域名最优节点：按完整域名为每个站点自动选择最优出站；支持直连优先、临时映射、urltest 先行出站，以及独立 Chrome 扩展的实际体验上报/手动覆盖/本页域名总览 |
+| [plugin-domain-best-node](plugins/domain-best-node/README.md) | v2.4.4 | 域名最优节点：按完整域名为每个站点自动选择最优出站；支持直连优先、临时映射、urltest 先行出站，以及独立 Chrome 扩展的实际体验上报/手动覆盖/本页域名总览/网页吸附悬浮条/页面内完整面板 |
 
 ## 自建插件源
 
@@ -44,8 +44,11 @@ singboxgui/
    ├─ README.md
    ├─ manifest.json
    ├─ background.js
-   ├─ content.js
-   └─ popup.html / popup.css / popup.js
+   ├─ content.js                    # 页面数据采集
+   ├─ dock.js                       # 网页边缘吸附悬浮条
+   ├─ panel.js                      # 页面内完整面板
+   ├─ menu.html / menu.js / menu.css # 扩展图标菜单
+   └─ options.html / options.js / options.css  # 设置
 ```
 
 ## 发布流程
