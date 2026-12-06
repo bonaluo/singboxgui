@@ -20,8 +20,8 @@
 
 ### 验证
 
-- `tests/availability.test.mjs` 62/62 通过（新增真实路径校验、资源共识、真实 TTFB 评分、证据覆盖探测失败、主文档真实证据用例）。
-- `browser-extension/tests/webrequest.test.mjs` 8/8 通过（状态/TTFB/sampleUrl、缓存排除、错误黑名单、关闭开关、错误页报告）。
+- `tests/availability.test.mjs` 64/64 通过（新增真实路径校验、资源共识、真实 TTFB 评分、证据覆盖探测失败、主文档真实证据用例）。
+- `browser-extension/tests/webrequest.test.mjs` 9/9 通过（状态/TTFB/sampleUrl、缓存排除、错误黑名单、关闭开关、错误页报告）。
 - 构建一致性、`node --check`、宿主加载冒烟与 `release.mjs --check` 通过；配置键集合校验已加入 release 检查。
 
 ## v2.4.4（2026-12-06）

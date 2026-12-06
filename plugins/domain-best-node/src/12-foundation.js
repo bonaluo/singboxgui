@@ -70,6 +70,20 @@
 
   const PROBE_AUTH_PATH_RE =
     /(^|\/)(login|signin|signup|logout|auth|oauth|session|token|signature)(\/|$)/i
+  const PROBE_BLOCK_PATH_RE = /^\/(generate_204|gen_204|favicon\.ico)(\/|$)/i
+
+  const isBlockedProbePath = (raw) => {
+    try {
+      const path = new URL(String(raw || '')).pathname
+      let decoded = path
+      try {
+        decoded = decodeURIComponent(path)
+      } catch {}
+      return PROBE_BLOCK_PATH_RE.test(decoded)
+    } catch {
+      return true
+    }
+  }
 
   /** 校验扩展上报的真实资源 URL，避免把 query/token 路径带进插件状态 */
   const sanitizeProbeUrl = (raw, expectedHost, sampleType = '', sampleStatus = 0) => {
@@ -90,6 +104,7 @@
     try {
       decodedPath = decodeURIComponent(path)
     } catch {}
+    if (PROBE_BLOCK_PATH_RE.test(decodedPath)) return ''
     const segments = decodedPath.split('/').filter(Boolean)
     if (segments.some((segment) => segment === '.' || segment === '..')) return ''
     if (PROBE_AUTH_PATH_RE.test(decodedPath)) return ''
@@ -111,6 +126,7 @@
   const probeUrlFresh = (entry, settings, now = Date.now()) => {
     if (!settings?.realPathProbe) return ''
     if (!entry?.probeUrl) return ''
+    if (isBlockedProbePath(entry.probeUrl)) return ''
     if (now - (Number(entry.probeUrlAt) || 0) > settings.probeUrlMaxAgeMs) return ''
     if (Number(entry.probeUrlFailStreak) >= 2) return ''
     return entry.probeUrl

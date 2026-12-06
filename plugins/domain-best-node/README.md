@@ -590,7 +590,7 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 
 ## 验证记录
 
-v2.5.0 真实体验闭环（插件 62/62、扩展 8/8 通过）：
+v2.5.0 真实体验闭环（插件 64/64、扩展 9/9 通过）：
 
 - 新增 `sanitizeProbeUrl` / `resolveTestUrl`：资源域只用真实路径，主文档根路径优先、第二轮兜底；yt3 头像式长 ID 允许，query/跨 host/未观测 token 拒绝。
 - 新增 `deriveResourceConsensus`：2 条 2xx → ok/high，单条 2xx → ok/medium，单条 404、2xx+403 混合、全 404、缓存均不写证据；2 条 403 → blocked/high。

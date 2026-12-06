@@ -37,6 +37,10 @@
       if (st === 200 || st === 206) {
         return { failureClass: 'ok', confidence: 'high', source, status: st, reason: sampleOk ? 'real_path_ok_sample' : 'real_path_ok' }
       }
+      // 真实资源可能返回 204（如连通性端点）；204 已证明节点能访问该 host
+      if (st === 204) {
+        return { failureClass: 'ok', confidence: 'medium', source, status: st, reason: 'real_path_http_204' }
+      }
       if (st === 400 || st === 404 || st === 405 || st === 410 || st === 501) {
         return { failureClass: 'probe_path_invalid', confidence: 'low', source, status: st, reason: 'real_path_invalid' }
       }

@@ -434,6 +434,20 @@ export default (Plugin) => {
 
   const PROBE_AUTH_PATH_RE =
     /(^|\/)(login|signin|signup|logout|auth|oauth|session|token|signature)(\/|$)/i
+  const PROBE_BLOCK_PATH_RE = /^\/(generate_204|gen_204|favicon\.ico)(\/|$)/i
+
+  const isBlockedProbePath = (raw) => {
+    try {
+      const path = new URL(String(raw || '')).pathname
+      let decoded = path
+      try {
+        decoded = decodeURIComponent(path)
+      } catch {}
+      return PROBE_BLOCK_PATH_RE.test(decoded)
+    } catch {
+      return true
+    }
+  }
 
   /** 校验扩展上报的真实资源 URL，避免把 query/token 路径带进插件状态 */
   const sanitizeProbeUrl = (raw, expectedHost, sampleType = '', sampleStatus = 0) => {
@@ -454,6 +468,7 @@ export default (Plugin) => {
     try {
       decodedPath = decodeURIComponent(path)
     } catch {}
+    if (PROBE_BLOCK_PATH_RE.test(decodedPath)) return ''
     const segments = decodedPath.split('/').filter(Boolean)
     if (segments.some((segment) => segment === '.' || segment === '..')) return ''
     if (PROBE_AUTH_PATH_RE.test(decodedPath)) return ''
@@ -475,6 +490,7 @@ export default (Plugin) => {
   const probeUrlFresh = (entry, settings, now = Date.now()) => {
     if (!settings?.realPathProbe) return ''
     if (!entry?.probeUrl) return ''
+    if (isBlockedProbePath(entry.probeUrl)) return ''
     if (now - (Number(entry.probeUrlAt) || 0) > settings.probeUrlMaxAgeMs) return ''
     if (Number(entry.probeUrlFailStreak) >= 2) return ''
     return entry.probeUrl
@@ -2062,6 +2078,10 @@ export default (Plugin) => {
     if (source === 'real_path_probe') {
       if (st === 200 || st === 206) {
         return { failureClass: 'ok', confidence: 'high', source, status: st, reason: sampleOk ? 'real_path_ok_sample' : 'real_path_ok' }
+      }
+      // 真实资源可能返回 204（如连通性端点）；204 已证明节点能访问该 host
+      if (st === 204) {
+        return { failureClass: 'ok', confidence: 'medium', source, status: st, reason: 'real_path_http_204' }
       }
       if (st === 400 || st === 404 || st === 405 || st === 410 || st === 501) {
         return { failureClass: 'probe_path_invalid', confidence: 'low', source, status: st, reason: 'real_path_invalid' }

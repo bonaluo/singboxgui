@@ -5,6 +5,8 @@
 (() => {
   const STATIC_TYPES = new Set(['img', 'image', 'script', 'link', 'stylesheet', 'css', 'font']);
   const AUTH_PATH_RE = /(^|\/)(login|signin|signup|logout|auth|oauth|session|token|signature)(\/|$)/i;
+  // 连通性探针/站点图标不是内容资源，不能作为域名的真实资源复测目标
+  const BLOCKED_SAMPLE_PATH_RE = /^\/(generate_204|gen_204|favicon\.ico)(\/|$)/i;
 
   const isBadHost = (host) => {
     if (!host) return true
@@ -62,6 +64,7 @@
     try {
       decodedPath = decodeURIComponent(path)
     } catch {}
+    if (BLOCKED_SAMPLE_PATH_RE.test(decodedPath)) return ''
     const segments = decodedPath.split('/').filter(Boolean)
     if (segments.some((segment) => segment === '.' || segment === '..')) return ''
     if (AUTH_PATH_RE.test(decodedPath)) return ''

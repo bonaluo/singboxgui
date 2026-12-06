@@ -2811,3 +2811,45 @@ test('onboardResourceHost：没有真实资源 URL 时不占预算、不建条�
     closeTimers()
   }
 })
+
+test('sanitizeProbeUrl/probeUrlFresh：generate_204 不作为真实资源路径', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    assert.equal(
+      internals.sanitizeProbeUrl(
+        'https://i.ytimg.com/generate_204',
+        'i.ytimg.com',
+        'link',
+        200,
+      ),
+      '',
+    )
+    const settings = internals.readConfig()
+    settings.realPathProbe = true
+    settings.probeUrlMaxAgeMs = 7 * 24 * 60 * 60 * 1000
+    assert.equal(
+      internals.probeUrlFresh(
+        {
+          probeUrl: 'https://i.ytimg.com/generate_204',
+          probeUrlAt: Date.now(),
+          probeUrlFailStreak: 0,
+        },
+        settings,
+      ),
+      '',
+    )
+  } finally {
+    closeTimers()
+  }
+})
+
+test('classifyResult：real_path_probe 的 204 是可用的中等证据', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const result = internals.classifyResult({ source: 'real_path_probe', status: 204 })
+    assert.equal(result.failureClass, 'ok')
+    assert.equal(result.confidence, 'medium')
+  } finally {
+    closeTimers()
+  }
+})

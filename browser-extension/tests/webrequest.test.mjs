@@ -327,3 +327,25 @@ test('webRequest：ORB/CSP 浏览器拦截不计入节点网络失败', () => {
   assert.equal(payload.net.hosts.length, 0, '浏览器拦截不应生成 host 失败统计')
   api.reset(1)
 })
+
+test('shared：连通性探针 generate_204 不作为真实资源样本', () => {
+  const { context } = load()
+  assert.equal(
+    context.DaoShared.sanitizeResourceUrl(
+      'https://i.ytimg.com/generate_204',
+      'link',
+      200,
+      'i.ytimg.com',
+    ),
+    '',
+  )
+  assert.equal(
+    context.DaoShared.sanitizeResourceUrl(
+      'https://cdn.example.com/favicon.ico',
+      'img',
+      200,
+      'cdn.example.com',
+    ),
+    '',
+  )
+})
