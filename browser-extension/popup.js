@@ -3,6 +3,7 @@
 const errorStore = chrome.storage.session || chrome.storage.local
 const domainInput = document.getElementById('domain')
 const view = document.getElementById('view')
+const pageList = document.getElementById('pageList')
 const serviceStatus = document.getElementById('serviceStatus')
 const serviceText = document.getElementById('serviceText')
 const failedBanner = document.getElementById('failedBanner')
@@ -15,10 +16,15 @@ const state = {
   busy: false,
   pendingMode: '',
   notice: null,
+  failedHost: '',
+  pageTabId: null,
+  pageBusy: false,
+  page: { status: 'idle', domains: [], error: '', offline: false, queryFailed: false },
 }
 
 let noticeTimer = 0
 let querySeq = 0
+let pageSeq = 0
 
 const send = (message) =>
   new Promise((resolve, reject) => {
@@ -102,10 +108,35 @@ const routeCardHTML = () => {
   const isProxy = item.mode === 'proxy'
   const modeClass = isDirect ? 'direct' : isProxy ? 'proxy' : 'none'
   const routeLabel = isDirect ? '直连' : isProxy ? '代理' : '未映射'
-  const chain = exp?.actualChain || ''
+  const actualInfo = item.actual || null
+  const chain = actualInfo?.chains?.length
+    ? actualInfo.chains.slice().reverse().join(' → ')
+    : actualInfo?.chain || exp?.actualChain || ''
   const chosenLabel = item.chosen === 'direct' ? '直连' : item.chosen || routeLabel
-  const actual =
-    item.actualRoute === 'direct' ? '直连' : item.actualRoute === 'proxy' ? '代理' : exp ? '未知' : '待上报'
+  const actual = actualInfo
+    ? actualInfo.route === 'direct'
+      ? '直连'
+      : actualInfo.route === 'proxy'
+        ? actualInfo.chain
+        : actualInfo.route === 'block'
+          ? '拦截'
+          : actualInfo.route === 'dns'
+            ? 'DNS'
+            : '未知'
+    : item.actualRoute === 'direct'
+      ? '直连'
+      : item.actualRoute === 'proxy'
+        ? '代理'
+        : exp
+          ? '未知'
+          : '待上报'
+  const actualRoute = actualInfo?.route || exp?.actualRoute || ''
+  const actualDetailTitle = actualInfo
+    ? `${
+        PAGE_ACTUAL_SOURCE[actualInfo.source] ||
+        (actualInfo.live ? '当前连接' : '最近记录')
+      }${chain ? `：${chain}` : ''}`
+    : chain || actual
   const override =
     item.override === 'direct' ? '强制直连' : item.override === 'proxy' ? '强制代理' : '自动'
   const warnings = []
@@ -115,7 +146,7 @@ const routeCardHTML = () => {
       `直连暂停至 ${new Date(item.blockDirectUntil).toLocaleString('zh-CN', { hour12: false })}`,
     )
   }
-  if (exp?.actualRoute && item.mode !== 'none' && exp.actualRoute !== item.mode) {
+  if (actualRoute && item.mode !== 'none' && actualRoute !== item.mode) {
     warnings.push('实际连接与映射不一致，通常是旧连接尚未关闭。')
   }
   const modeButton = (mode, label) => {
@@ -137,7 +168,7 @@ const routeCardHTML = () => {
     ${chain ? `<div class="route-chain" title="${esc(chain)}">${esc(chain)}</div>` : ''}
     <dl class="readouts">
       <div><dt>映射</dt><dd title="${esc(chosenLabel)}">${esc(chosenLabel)}</dd></div>
-      <div><dt>实际链路</dt><dd>${esc(actual)}</dd></div>
+      <div><dt>实际链路</dt><dd title="${esc(actualDetailTitle)}">${esc(actual)}</dd></div>
       <div><dt>手动覆盖</dt><dd>${esc(override)}</dd></div>
     </dl>
     ${
@@ -163,6 +194,159 @@ const routeCardHTML = () => {
     </div>
     ${state.notice ? `<div class="notice ${state.notice.type}">${esc(state.notice.text)}</div>` : ''}
   </section>`
+}
+
+/* ------------------------------------------------------------------ */
+/* 本页域名总览                                                        */
+/* ------------------------------------------------------------------ */
+
+const pageAssignedValue = (item) => item?.assigned ?? item?.chosen ?? null
+
+const pageAssigned = (item) => {
+  if (!item) return { text: '未观测', tone: 'muted' }
+  const assigned = pageAssignedValue(item)
+  if (assigned === 'direct') {
+    return item.mapping === 'none'
+      ? { text: '直连（未写入）', tone: 'warn' }
+      : { text: '直连', tone: 'direct' }
+  }
+  if (assigned) {
+    if (item.mapping === 'none') return { text: `${assigned}（未写入）`, tone: 'warn' }
+    return { text: assigned, tone: 'proxy' }
+  }
+  if (item.mapping === 'fallback') return { text: '先行（urltest）', tone: 'warn' }
+  if (item.status === 'unavailable') return { text: '无可行节点', tone: 'danger' }
+  if (item.status === 'pending') return { text: '计算中', tone: 'warn' }
+  if (item.status === 'failed') return { text: '计算失败', tone: 'danger' }
+  if (item.status === 'stale') return { text: '已过期', tone: 'muted' }
+  return { text: '未映射', tone: 'muted' }
+}
+
+const pageActual = (item) => {
+  const actual =
+    item?.actual ||
+    (item?.experience?.actualChain
+      ? { chain: item.experience.actualChain, route: item.experience.actualRoute }
+      : null)
+  if (!actual || !actual.chain) return { text: '未知', tone: 'muted' }
+  if (actual.chain === 'direct') return { text: '直连', tone: 'direct' }
+  if (actual.chain === 'block') return { text: '拦截', tone: 'danger' }
+  if (actual.chain === 'dns') return { text: 'DNS', tone: 'muted' }
+  return { text: actual.chain, tone: 'plain' }
+}
+
+// 只有「已写入映射」时才把分配与实际不同标成异常；
+// 未映射/先行/无可行节点的域名本来就会走原路由。
+const pageMismatch = (item) => {
+  if (!item || (item.mapping !== 'node' && item.mapping !== 'direct')) return false
+  const chain = item.actual?.chain || item.experience?.actualChain || ''
+  if (!chain) return false
+  const assigned = pageAssignedValue(item)
+  if (item.mapping === 'direct' || assigned === 'direct') return chain !== 'direct'
+  return chain !== assigned
+}
+
+const pageMetaText = (item) => {
+  const parts = []
+  const exp = item?.experience
+  if (exp) {
+    if (Number.isFinite(exp.ttfbMs)) parts.push(`TTFB ${fmtMs(exp.ttfbMs)}`)
+    if (Number.isFinite(exp.loadMs)) parts.push(`加载 ${fmtMs(exp.loadMs)}`)
+    if (
+      !Number.isFinite(exp.ttfbMs) &&
+      !Number.isFinite(exp.loadMs) &&
+      Number.isFinite(exp.resourceCount)
+    ) {
+      parts.push(`${fmtCount(exp.resourceCount)} 个资源`)
+    }
+  }
+  return parts.join(' · ')
+}
+
+const PAGE_ACTUAL_SOURCE = {
+  live: '当前连接',
+  recent: '最近连接',
+  entry: '最近记录',
+  experience: '最近上报',
+}
+
+const pageRowHTML = (entry) => {
+  const item = entry.plugin
+  const assigned = pageAssigned(item)
+  const actual = pageActual(item)
+  const mismatch = pageMismatch(item)
+  const meta = pageMetaText(item)
+  const actualSource = item?.actual
+    ? PAGE_ACTUAL_SOURCE[item.actual.source] || '最近记录'
+    : item?.experience?.actualChain
+      ? '最近上报'
+      : '未知'
+  return `<li class="domain-row${mismatch ? ' mismatch' : ''}" data-domain="${esc(entry.host)}" tabindex="0" role="button" aria-label="查看 ${esc(entry.host)} 的路由详情">
+    <div class="domain-line">
+      <span class="domain-name" title="${esc(entry.host)}">${esc(entry.host)}</span>
+      ${entry.main ? '<span class="domain-badge">主页面</span>' : ''}
+      <span class="domain-count">${entry.count ? `${fmtCount(entry.count)} 个请求` : ''}</span>
+    </div>
+    <div class="domain-line nodes">
+      <span class="node-chip ${assigned.tone}" title="插件分配：${esc(assigned.text)}">分配 ${esc(assigned.text)}</span>
+      <span class="node-chip ${actual.tone}" title="实际节点（${actualSource}）：${esc(actual.text)}${mismatch ? '（与分配不一致）' : ''}">实际 ${esc(actual.text)}${mismatch ? ' ⚠' : ''}</span>
+    </div>
+    ${meta ? `<div class="domain-meta">${esc(meta)}</div>` : ''}
+  </li>`
+}
+
+const pageCardHTML = () => {
+  const page = state.page
+  if (page.status === 'idle') return ''
+  if (page.status === 'loading') {
+    return `<section class="card page-card">
+      <div class="page-head"><span class="section-label">本页域名</span><span class="section-note">加载中…</span></div>
+    </section>`
+  }
+  if (page.status === 'error') {
+    return `<section class="card page-card">
+      <div class="page-head"><span class="section-label">本页域名</span></div>
+      <p class="page-empty">${esc(page.error || '读取本页域名失败')}</p>
+    </section>`
+  }
+  if (!page.domains.length) {
+    return `<section class="card page-card">
+      <div class="page-head"><span class="section-label">本页域名</span></div>
+      <p class="page-empty">当前页面还没有可展示的资源域名。</p>
+    </section>`
+  }
+  const mapped = page.domains.filter((entry) => {
+    const item = entry.plugin
+    return !!item && (item.mapping === 'node' || item.mapping === 'direct')
+  }).length
+  return `<section class="card page-card">
+    <div class="page-head">
+      <span class="section-label">本页域名 <b>${fmtCount(page.domains.length)}</b>${
+        mapped ? `<span class="section-note">已映射 ${fmtCount(mapped)}</span>` : ''
+      }</span>
+      <button type="button" class="link" data-action="refreshPage" ${state.pageBusy ? 'disabled' : ''}>${
+        state.pageBusy ? '刷新中…' : '刷新'
+      }</button>
+    </div>
+    <ul class="domain-list">${page.domains.map(pageRowHTML).join('')}</ul>
+    ${
+      page.offline
+        ? '<p class="page-note">插件服务未连接，暂时只能看到页面域名；连接后可显示分配节点与实际节点。</p>'
+        : page.queryFailed
+          ? '<p class="page-note">插件没有返回本页域名状态（可能版本较旧或接口异常）；域名列表仍然可用。</p>'
+          : ''
+    }
+    <p class="page-note">分配 = 插件为该域名选择的节点；实际 = 当前连接真实走的节点。不一致通常是旧连接未关闭、无可行节点回退 urltest，或连接走 UDP。</p>
+  </section>`
+}
+
+const renderPage = () => {
+  if (!pageList) return
+  const previousList = pageList.querySelector('.domain-list')
+  const scrollTop = previousList ? previousList.scrollTop : 0
+  pageList.innerHTML = pageCardHTML()
+  const nextList = pageList.querySelector('.domain-list')
+  if (nextList && scrollTop) nextList.scrollTop = scrollTop
 }
 
 const idleHTML = () => `
@@ -207,6 +391,7 @@ const renderView = () => {
 const render = () => {
   renderService()
   renderView()
+  renderPage()
   const queryBtn = document.getElementById('queryBtn')
   queryBtn.disabled = state.busy || state.view.kind === 'loading'
 }
@@ -346,8 +531,92 @@ const override = async (mode) => {
     state.busy = false
     state.pendingMode = ''
     await query(true)
+    loadPage(state.pageTabId, true)
     if (state.notice) armNoticeTimer()
   }
+}
+
+/**
+ * 读取当前标签页的域名列表，再批量查询插件状态。
+ * 内容脚本不可用（例如错误页、chrome:// 页面）时退回标签页 URL / 失败域名。
+ */
+const loadPage = async (tabId, manual = false) => {
+  const seq = ++pageSeq
+  if (tabId === null || tabId === undefined) {
+    state.pageBusy = false
+    state.page = { status: 'idle', domains: [], error: '', offline: false, queryFailed: false }
+    renderPage()
+    return
+  }
+  state.pageBusy = true
+  if (manual || state.page.status === 'idle') {
+    state.page = { ...state.page, status: 'loading', error: '' }
+  }
+  renderPage()
+  let collected = null
+  try {
+    collected = await send({ type: 'pageDomains', tabId })
+  } catch (error) {
+    collected = { ok: false, error: error?.message || String(error) }
+  }
+  if (seq !== pageSeq) return
+  let entries = Array.isArray(collected?.domains) ? collected.domains : []
+  if (!entries.length) {
+    let fallbackHost = state.failedHost || ''
+    if (!fallbackHost) {
+      const tabs = await queryTabs()
+      if (seq !== pageSeq) return
+      try {
+        const url = new URL(tabs[0]?.url || '')
+        // chrome://、扩展页等非 HTTP(S) 页面的 hostname 不是真实域名
+        if (/^https?:$/.test(url.protocol)) fallbackHost = url.hostname
+      } catch {}
+    }
+    if (fallbackHost) {
+      entries = [{ host: fallbackHost, main: true, count: 0, bytes: 0, maxTtfbMs: 0, maxMs: 0 }]
+    }
+  }
+  const states = Object.create(null)
+  const offline = state.service.status !== 'online'
+  let queryFailed = false
+  if (!offline && entries.length) {
+    try {
+      const response = await send({ type: 'page', domains: entries.map((entry) => entry.host) })
+      if (seq !== pageSeq) return
+      const result = (response?.results || []).find(
+        (item) => item?.ok && Array.isArray(item.result?.domains),
+      )?.result
+      if (result?.domains) {
+        for (const item of result.domains) {
+          if (item && item.domain) states[item.domain] = item
+        }
+      } else {
+        queryFailed = true
+      }
+    } catch {
+      if (seq !== pageSeq) return
+      queryFailed = true
+    }
+  }
+  state.page = {
+    status: 'ready',
+    domains: entries.map((entry) => ({ ...entry, plugin: states[entry.host] || null })),
+    error: '',
+    offline,
+    queryFailed,
+  }
+  state.pageBusy = false
+  renderPage()
+}
+
+const selectDomain = (domain) => {
+  if (!domain || state.busy) return
+  domainInput.value = domain
+  query().then(() => {
+    try {
+      view.scrollIntoView({ block: 'nearest' })
+    } catch {}
+  })
 }
 
 /* ------------------------------------------------------------------ */
@@ -362,7 +631,25 @@ queryForm.addEventListener('submit', (event) => {
 serviceStatus.addEventListener('click', () => {
   loadTargets(true).then(() => {
     if (domainInput.value) query(true)
+    loadPage(state.pageTabId, true)
   })
+})
+
+pageList.addEventListener('click', (event) => {
+  if (event.target.closest('[data-action="refreshPage"]')) {
+    loadPage(state.pageTabId, true)
+    return
+  }
+  const row = event.target.closest('[data-domain]')
+  if (row) selectDomain(row.dataset.domain)
+})
+
+pageList.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return
+  const row = event.target.closest('[data-domain]')
+  if (!row) return
+  event.preventDefault()
+  selectDomain(row.dataset.domain)
 })
 
 view.addEventListener('click', (event) => {
@@ -385,6 +672,7 @@ view.addEventListener('click', (event) => {
 const init = async () => {
   const tabs = await queryTabs()
   const tab = tabs[0]
+  state.pageTabId = tab?.id ?? null
   let host = ''
   try {
     const url = new URL(tab?.url || '')
@@ -396,6 +684,7 @@ const init = async () => {
       const data = await storageGet(key)
       const failed = data[key]
       if (failed?.host) {
+        state.failedHost = failed.host
         domainInput.value = failed.host
         failedBanner.hidden = false
         failedBanner.textContent = `本标签页上次加载失败：${failed.host}${
@@ -411,6 +700,7 @@ const init = async () => {
     state.view = { kind: 'idle', message: '' }
     render()
   }
+  await loadPage(state.pageTabId)
 }
 
 init()

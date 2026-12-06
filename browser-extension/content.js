@@ -66,6 +66,70 @@
     }
   }
 
+  /**
+   * 扩展弹窗「本页域名」：主文档 + 当前页面实际加载过的资源域名。
+   * 只使用 performance timing，不读取页面内容，域名数量与上报保持一致（最多 30 个子域）。
+   */
+  const collectPageDomains = () => {
+    const resources = collectResources()
+    const mainHost = location.hostname
+    const byHost = new Map()
+    if (!isBadHost(mainHost)) {
+      let nav = null
+      try {
+        nav = performance.getEntriesByType('navigation')?.[0] || null
+      } catch {
+        nav = null
+      }
+      byHost.set(mainHost, {
+        host: mainHost,
+        main: true,
+        count: 1,
+        bytes: Number(nav?.transferSize) || 0,
+        maxTtfbMs:
+          nav && Number(nav.responseStart) > 0 && Number(nav.startTime) >= 0
+            ? Math.max(0, Math.round(Number(nav.responseStart) - Number(nav.startTime)))
+            : 0,
+        maxMs: nav ? Math.max(0, Math.round(Number(nav.duration) || 0)) : 0,
+      })
+    }
+    for (const item of resources.hosts) {
+      const existing = byHost.get(item.host)
+      if (existing) {
+        existing.count += item.count
+        existing.bytes += item.bytes
+        existing.maxTtfbMs = Math.max(existing.maxTtfbMs, item.maxTtfbMs)
+        existing.maxMs = Math.max(existing.maxMs, item.maxMs)
+      } else {
+        byHost.set(item.host, { ...item })
+      }
+    }
+    return {
+      ok: true,
+      host: mainHost,
+      url: location.href,
+      at: Date.now(),
+      domains: [...byHost.values()].sort(
+        (a, b) =>
+          Number(!!b.main) - Number(!!a.main) ||
+          b.count - a.count ||
+          (a.host > b.host ? 1 : a.host < b.host ? -1 : 0),
+      ),
+    }
+  }
+
+  // 弹窗按需查询本页域名；只在顶层框架响应，避免 iframe 重复回答
+  try {
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (message?.type !== 'pageDomains') return
+      try {
+        sendResponse(collectPageDomains())
+      } catch (error) {
+        sendResponse({ ok: false, error: String(error?.message || error) })
+      }
+    })
+  } catch {}
+
   const reportExperience = () => {
     if (reported) return
     reported = true

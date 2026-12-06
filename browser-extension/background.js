@@ -14,6 +14,10 @@ const portCache = new Map()
 const errorStore = chrome.storage.session || chrome.storage.local
 // 单个端口的探测上限：端口被占用但不响应时不能拖住整个探测
 const PROBE_TIMEOUT_MS = 800
+// 批量/逐域查询上限：插件或 Clash API 卡住时，弹窗仍能回退到域名列表
+const PAGE_TIMEOUT_MS = 4000
+const STATE_TIMEOUT_MS = 2500
+const PAGE_DOMAINS_TIMEOUT_MS = 1500
 
 async function request(target, method, url, data, timeoutMs = 0) {
   const headers = {
@@ -154,6 +158,117 @@ async function forwardTargets() {
   return { ok: results.some((item) => item.port), results }
 }
 
+/** 旧版插件没有 /page：逐个域名调用 /state，保持扩展可用 */
+async function queryStatesOnPort(target, port, domains) {
+  const list = []
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < domains.length) {
+      const domain = domains[cursor++]
+      try {
+        const res = await request(
+          target,
+          'GET',
+          `http://127.0.0.1:${port}/state?domain=${encodeURIComponent(domain)}`,
+          null,
+          STATE_TIMEOUT_MS,
+        )
+        if (res.ok && res.json) {
+          list.push({ ...res.json, domain: res.json.domain || domain })
+        }
+      } catch {}
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, domains.length) }, worker))
+  return list
+}
+
+/**
+ * 本页域名总览：一次批量查询插件分配节点、映射状态与实际链路。
+ * 插件返回 404（版本较旧）时回退为逐域名 /state。
+ */
+async function forwardPage(domains) {
+  const list = [
+    ...new Set(
+      (Array.isArray(domains) ? domains : [])
+        .map((domain) => String(domain || '').trim().toLowerCase())
+        .filter(Boolean),
+    ),
+  ].slice(0, 100)
+  if (!list.length) return { ok: false, error: 'no-domains', results: [] }
+  const targets = await activeTargets('')
+  if (!targets.length) {
+    return { ok: false, error: '未找到插件体验服务', results: [] }
+  }
+  const results = []
+  for (const { target, port } of targets) {
+    try {
+      const res = await request(
+        target,
+        'GET',
+        `http://127.0.0.1:${port}/page?domains=${encodeURIComponent(list.join(','))}`,
+        null,
+        PAGE_TIMEOUT_MS,
+      )
+      results.push({ target: target.name, ok: res.ok, status: res.status, result: res.json })
+      if (!res.ok) portCache.delete(target.name)
+    } catch (error) {
+      portCache.delete(target.name)
+      results.push({ target: target.name, ok: false, error: String(error?.message || error) })
+    }
+  }
+  const hasPageData = results.some((item) => Array.isArray(item.result?.domains))
+  // 只有明确 404（插件版本较旧）才逐域回退；超时/网络错误直接报错，
+  // 避免插件或 Clash API 卡住时又发 30 个请求把弹窗拖住。
+  const allNotFound = results.length > 0 && results.every((item) => item.status === 404)
+  if (!hasPageData && allNotFound) {
+    for (const { target, port } of targets) {
+      const states = await queryStatesOnPort(target, port, list)
+      if (states.length) {
+        results.push({
+          target: target.name,
+          ok: true,
+          status: 200,
+          result: { ok: true, plugin: target.name, fallback: true, domains: states },
+        })
+        break
+      }
+    }
+  }
+  return { ok: results.some((item) => item.ok), results }
+}
+
+/** 向当前标签页的内容脚本索取本页实际加载过的域名 */
+function pageDomainsForTab(tabId) {
+  if (tabId === null || tabId === undefined) {
+    return Promise.resolve({ ok: false, error: 'no-tab' })
+  }
+  return new Promise((resolve) => {
+    let done = false
+    let timer = 0
+    const finish = (value) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    timer = setTimeout(
+      () => finish({ ok: false, error: 'content-script-timeout' }),
+      PAGE_DOMAINS_TIMEOUT_MS,
+    )
+    try {
+      chrome.tabs.sendMessage(tabId, { type: 'pageDomains' }, (response) => {
+        const error = chrome.runtime.lastError
+        if (error) finish({ ok: false, error: error.message })
+        else if (response?.ok) finish(response)
+        else finish({ ok: false, error: response?.error || 'no-content-script' })
+      })
+    } catch (error) {
+      finish({ ok: false, error: String(error?.message || error) })
+    }
+  })
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handle = async () => {
     switch (message?.type) {
@@ -163,6 +278,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return forwardOverride(String(message.domain || ''), String(message.mode || ''))
       case 'state':
         return forwardState(String(message.domain || ''))
+      case 'page':
+        return forwardPage(message.domains)
+      case 'pageDomains':
+        return pageDomainsForTab(message.tabId)
       case 'targets':
         return forwardTargets()
       default:

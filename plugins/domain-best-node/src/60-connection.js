@@ -222,6 +222,44 @@
     return true
   }
 
+  /**
+   * 记录每个域名的最近真实链路。
+   * 用于浏览器扩展「本页域名」总览：即使该域名未纳管、是 UDP/QUIC，
+   * 或连接已经关闭，也能展示最近一次实际走的节点。
+   */
+  const recordActualRoute = (host, conn, now) => {
+    const chains = Array.isArray(conn?.chains) ? conn.chains.filter(Boolean) : []
+    const leaf = String(chains[0] || '')
+    if (!leaf) return null
+    const route = {
+      route: leaf === 'direct' ? 'direct' : leaf === 'block' ? 'block' : leaf === 'dns' ? 'dns' : 'proxy',
+      chain: leaf,
+      chains: chains.slice(0, 10),
+      rule: String(conn?.rule || ''),
+      network: String(conn?.metadata?.network || 'tcp'),
+      at: now,
+    }
+    // Map 保持插入顺序：先删后加，超出上限时淘汰最久未更新的域名
+    runtime.recentRoutes.delete(host)
+    runtime.recentRoutes.set(host, route)
+    while (runtime.recentRoutes.size > DAO_RECENT_ROUTE_LIMIT) {
+      const oldest = runtime.recentRoutes.keys().next().value
+      if (oldest === undefined) break
+      runtime.recentRoutes.delete(oldest)
+    }
+    const entry = state.domains[host]
+    if (entry) {
+      // 同一链路只刷新时间戳；链路变化时替换并保留完整 chains
+      const prev = entry.lastRoute
+      if (prev && prev.chain === route.chain && prev.rule === route.rule && prev.network === route.network) {
+        prev.at = now
+      } else {
+        entry.lastRoute = route
+      }
+    }
+    return route
+  }
+
   const handleConnections = (data) => {
     try {
       if (state.paused || !runtime.injected) return
@@ -234,10 +272,12 @@
       for (const conn of connections) {
         const type = String(conn?.metadata?.type || '')
         if (isTestInbound(type)) continue
-        if (!config.includeUDP && String(conn?.metadata?.network || 'tcp') !== 'tcp') continue
 
         const host = normalizeHost(conn?.metadata?.host)
         if (!host || isIgnorableHost(host)) continue
+        // 先记录真实链路：UDP/未纳管连接也要能在扩展里显示实际节点
+        recordActualRoute(host, conn, now)
+        if (!config.includeUDP && String(conn?.metadata?.network || 'tcp') !== 'tcp') continue
 
         const connId = conn?.id
         let isNew = false

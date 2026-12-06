@@ -113,6 +113,13 @@
     if (entry.scopeInvalid) lines.push('- 链路信息：路由规则已变化，等待重新分析')
     lines.push(`- 最近命中映射：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '未观察到'}`)
     if (entry.observedNode) lines.push(`- 当前实际节点：${entry.observedNode}`)
+    if (entry.lastRoute) {
+      lines.push(
+        `- 最近实际连接：${entry.lastRoute.chain || '-'}（${entry.lastRoute.network || '-'} · ${entry.lastRoute.rule || '-'} · ${
+          entry.lastRoute.at ? new Date(entry.lastRoute.at).toLocaleString() : '-'
+        }）`,
+      )
+    }
     lines.push('')
     lines.push(`### 候选与结果（${entry.results?.length || 0}）`)
     if (entry.results?.length) {

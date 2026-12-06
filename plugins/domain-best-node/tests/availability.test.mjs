@@ -62,6 +62,7 @@ const EXPORTED = [
   'applyManualDirect',
   'experienceStateFor',
   'experienceRequestHandler',
+  'recordActualRoute',
 ]
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -2032,6 +2033,196 @@ test('experienceRequestHandler：鉴权、上报与状态查询', async () => {
     )
     assert.equal(stateRes.code, 200)
     assert.equal(JSON.parse(stateRes.body).domain, 'exp.example.com')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('experienceRequestHandler：/page 批量返回分配节点、映射状态与实际链路', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.testInboundTag = 'dao-test-in'
+  const now = Date.now()
+  state.domains = {
+    'mapped.example.com': {
+      domain: 'mapped.example.com',
+      status: 'active',
+      mode: 'proxy',
+      chosen: 'A',
+      scope: { outbound: '🚀 节点选择' },
+      expiresAt: now + 60000,
+    },
+    'direct.example.com': directEntryOf('direct.example.com', now),
+    'unavailable.example.com': {
+      domain: 'unavailable.example.com',
+      status: 'unavailable',
+      mode: 'proxy',
+      chosen: null,
+      unavailableReason: 'root-probe-ambiguous',
+      reason: '根路径探测 403/401，无法判定节点是否可用',
+    },
+  }
+  runtime.slotDomains = { 0: ['mapped.example.com'] }
+  runtime.directDomains = ['direct.example.com']
+  runtime.fallbackDomains = { 0: ['pending.example.com'] }
+  runtime.recentRoutes.set('history.example.com', {
+    route: 'proxy',
+    chain: 'C',
+    chains: ['C', '🚀 节点选择'],
+    rule: 'domain_suffix=history.example.com => route(🚀 节点选择)',
+    network: 'udp',
+    at: now,
+  })
+  state.experience['expfallback.example.com'] = {
+    at: now,
+    route: 'proxy',
+    actualRoute: 'proxy',
+    actualChain: 'D',
+    actualRule: 'rule_set=GeoIP => route(🚀 节点选择)',
+    ttfbMs: 100,
+    loadMs: 200,
+  }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              id: 'c1',
+              metadata: { host: 'mapped.example.com', network: 'tcp' },
+              chains: ['A', '🚀 节点选择'],
+              rule: 'rule_set=dao-rs-0 => route(A)',
+              start: '2026-12-06T07:00:00+08:00',
+            },
+            {
+              id: 'c2',
+              metadata: { host: 'unknown.example.com', network: 'udp' },
+              chains: ['B', '🎈 自动选择', '🚀 节点选择'],
+              rule: 'rule_set=GeoLocation-!CN => route(🚀 节点选择)',
+              start: '2026-12-06T07:00:01+08:00',
+            },
+            {
+              id: 'probe-1',
+              metadata: { host: 'mapped.example.com', network: 'tcp', type: 'mixed/dao-test-in' },
+              chains: ['B'],
+              rule: 'auth_user=daou1 => route(B)',
+              start: '2026-12-06T07:00:02+08:00',
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  const makeRes = () => ({
+    code: 0,
+    body: '',
+    end(code, headers, body) {
+      this.code = code
+      this.body = body
+    },
+  })
+  try {
+    const res = makeRes()
+    await internals.experienceRequestHandler(
+      {
+        method: 'GET',
+        url: '/page?domains=mapped.example.com,direct.example.com,unavailable.example.com,unknown.example.com,pending.example.com,history.example.com,expfallback.example.com',
+        headers: { 'x-dao-token': 'dao-experience-v1' },
+      },
+      res,
+    )
+    assert.equal(res.code, 200)
+    const json = JSON.parse(res.body)
+    assert.equal(json.ok, true)
+    assert.equal(json.domains.length, 7)
+    const byDomain = Object.fromEntries(json.domains.map((item) => [item.domain, item]))
+    assert.equal(byDomain['mapped.example.com'].assigned, 'A')
+    assert.equal(byDomain['mapped.example.com'].mapping, 'node')
+    assert.equal(byDomain['mapped.example.com'].actual.chain, 'A')
+    assert.equal(byDomain['mapped.example.com'].actual.live, true)
+    assert.equal(byDomain['mapped.example.com'].actual.source, 'live')
+    assert.equal(byDomain['direct.example.com'].assigned, 'direct')
+    assert.equal(byDomain['direct.example.com'].mapping, 'direct')
+    assert.equal(byDomain['unavailable.example.com'].status, 'unavailable')
+    assert.equal(byDomain['unavailable.example.com'].assigned, null)
+    assert.equal(byDomain['unavailable.example.com'].mapping, 'none')
+    assert.equal(byDomain['pending.example.com'].mapping, 'fallback')
+    assert.equal(byDomain['unknown.example.com'].actual.chain, 'B')
+    assert.equal(byDomain['unknown.example.com'].actual.network, 'udp')
+    assert.equal(byDomain['unknown.example.com'].mapping, 'none')
+    assert.equal(byDomain['history.example.com'].actual.chain, 'C', '连接关闭后应回退到 recentRoutes')
+    assert.equal(byDomain['history.example.com'].actual.live, false)
+    assert.equal(byDomain['history.example.com'].actual.source, 'recent')
+    assert.equal(byDomain['history.example.com'].actual.network, 'udp')
+    assert.equal(byDomain['expfallback.example.com'].actual.chain, 'D', '没有实时/历史链路时回退到体验上报')
+    assert.equal(byDomain['expfallback.example.com'].actual.live, false)
+    assert.equal(byDomain['expfallback.example.com'].actual.source, 'experience')
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('experienceRequestHandler：/page 拒绝空参数并限制 100 个域名', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime } = internals
+  runtime.coreRunning = true
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: false, json: async () => ({}) })
+  const makeRes = () => ({
+    code: 0,
+    body: '',
+    end(code, headers, body) {
+      this.code = code
+      this.body = body
+    },
+  })
+  try {
+    const empty = makeRes()
+    await internals.experienceRequestHandler(
+      { method: 'GET', url: '/page?domains=', headers: { 'x-dao-token': 'dao-experience-v1' } },
+      empty,
+    )
+    assert.equal(empty.code, 400)
+
+    const domains = Array.from({ length: 101 }, (_, index) => `d${index}.example.com`).join(',')
+    const many = makeRes()
+    await internals.experienceRequestHandler(
+      { method: 'GET', url: `/page?domains=${domains}`, headers: { 'x-dao-token': 'dao-experience-v1' } },
+      many,
+    )
+    assert.equal(many.code, 200)
+    assert.equal(JSON.parse(many.body).domains.length, 100)
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('recordActualRoute：同一链路刷新时间戳，链路变化时替换最近实际连接', () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  state.domains['route.example.com'] = { domain: 'route.example.com' }
+  const conn = {
+    metadata: { host: 'route.example.com', network: 'tcp' },
+    chains: ['A', '🚀 节点选择'],
+    rule: 'rule_set=dao-rs-0 => route(A)',
+  }
+  try {
+    internals.recordActualRoute('route.example.com', conn, 1000)
+    assert.equal(state.domains['route.example.com'].lastRoute.chain, 'A')
+    assert.equal(state.domains['route.example.com'].lastRoute.at, 1000)
+    internals.recordActualRoute('route.example.com', conn, 2000)
+    assert.equal(state.domains['route.example.com'].lastRoute.at, 2000, '同一链路应刷新时间戳')
+    assert.equal(runtime.recentRoutes.get('route.example.com').at, 2000)
+    const next = { ...conn, chains: ['B', '🚀 节点选择'] }
+    internals.recordActualRoute('route.example.com', next, 3000)
+    assert.equal(state.domains['route.example.com'].lastRoute.chain, 'B')
+    assert.equal(state.domains['route.example.com'].lastRoute.at, 3000)
   } finally {
     closeTimers()
   }

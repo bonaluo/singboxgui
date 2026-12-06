@@ -5,16 +5,16 @@
 # 再在 GUI 关闭状态下把本条目合并进 data/plugins.yaml。
 - id: plugin-domain-best-node
   name: 域名最优节点
-  version: v2.4.3
+  version: v2.4.4
   group: Extensions
-  description: 按完整域名选择「对该站点真实可用且最快」的出站；先探测域名能否从本机直连，可直连则写入直连规则集并延长缓存（v2.3.0 直连优先），否则再对代理候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。v2.4.2 的实际体验上报提供独立 Chrome 扩展：把页面真实 TTFB/加载耗时上报给插件，直连体验慢会自动暂停直连并转代理，扩展弹窗也可强制当前域名直连/代理/自动。v2.2.0 的临时映射与 urltest 先行出站继续保留，显著缩短首次连接等待。
+  description: 按完整域名选择「对该站点真实可用且最快」的出站；先探测域名能否从本机直连，可直连则写入直连规则集并延长缓存（v2.3.0 直连优先），否则再对代理候选做可用性探测，只在可行节点内比较延迟/吞吐，无可行节点时回退原链路而不按延迟猜测。v2.4.2 的实际体验上报提供独立 Chrome 扩展：把页面真实 TTFB/加载耗时上报给插件，直连体验慢会自动暂停直连并转代理，扩展弹窗也可强制当前域名直连/代理/自动。v2.4.4 新增页面域名总览：Chrome 扩展列出本页所有已加载域名，并显示插件分配节点与实际连接节点（含 UDP/未纳管连接），用于解释与 GUI 首页连接列表的差异。v2.2.0 的临时映射与 urltest 先行出站继续保留，显著缩短首次连接等待。
   tags:
     - 功能扩展
     - 提升体验
   type: Http
   url: https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins/domain-best-node/plugin-domain-best-node.js
   path: data/plugins/plugin-domain-best-node.js
-  hash: "ec0e2dedb40ff49a5a71c203b2aeb56fb7d4d0ff10d9d511ecc95a36ab752905"
+  hash: "6b16d0c048d69e0375b7a31b7220770739898a93195419b2ba9d253e8a35195c"
   triggers:
     - on::manual
     - on::ready

@@ -93,33 +93,53 @@
     runtime.closeTimers.set(domain, timer)
   }
 
-  /** 读取 Clash API 当前连接的真实链路：host -> { route, chain, rule, start } */
+  /** 读取 Clash API 当前连接的真实链路：host -> { route, chain, chains, rule, network, start } */
   const getConnectionRoutes = async () => {
-    if (!runtime.coreRunning || !runtime.injected) return {}
+    // 只依赖内核是否运行：实际链路查询不要求本插件已完成注入，
+    // 热重载/恢复 runtime 的短窗口内也能给扩展返回真实节点。
     try {
+      const kernel = Plugins.useKernelApiStore()
+      if (!kernel?.running) return {}
       const api = getClashApi()
       if (!api) return {}
-      const res = await apiFetch('/connections')
-      if (!res.ok) return {}
-      const data = await res.json().catch(() => ({}))
-      const list = Array.isArray(data?.connections) ? data.connections : []
-      const map = {}
-      for (const conn of list) {
-        const host = normalizeHost(conn?.metadata?.host)
-        if (!host) continue
-        const leaf = String(conn?.chains?.[0] || '')
-        if (!leaf) continue
-        const start = String(conn?.start || '')
-        const prev = map[host]
-        if (prev && prev.start > start) continue
-        map[host] = {
-          route: leaf === 'direct' ? 'direct' : 'proxy',
-          chain: leaf,
-          rule: String(conn?.rule || ''),
-          start,
+      // 本地 Clash API 正常应在毫秒级返回；加超时避免 /page 或上报被挂住
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 2500)
+      try {
+        const res = await apiFetch('/connections', { signal: controller.signal })
+        if (!res.ok) return {}
+        const data = await res.json().catch(() => ({}))
+        const list = Array.isArray(data?.connections) ? data.connections : []
+        const map = {}
+        for (const conn of list) {
+          // 插件自己的测速连接（auth_user → 节点）不能当成用户实际链路
+          const connType = String(conn?.metadata?.type || '')
+          const testTag = runtime.testInboundTag
+          const isTestConn =
+            (testTag && (connType === testTag || connType.endsWith('/' + testTag))) ||
+            /\/?dao\d*-test-in$/.test(connType)
+          if (isTestConn) continue
+          const host = normalizeHost(conn?.metadata?.host)
+          if (!host) continue
+          const chains = Array.isArray(conn?.chains) ? conn.chains.filter(Boolean) : []
+          const leaf = String(chains[0] || '')
+          if (!leaf) continue
+          const start = String(conn?.start || '')
+          const prev = map[host]
+          if (prev && prev.start > start) continue
+          map[host] = {
+            route: leaf === 'direct' ? 'direct' : leaf === 'block' ? 'block' : leaf === 'dns' ? 'dns' : 'proxy',
+            chain: leaf,
+            chains: chains.slice(0, 10),
+            rule: String(conn?.rule || ''),
+            network: String(conn?.metadata?.network || 'tcp'),
+            start,
+          }
         }
+        return map
+      } finally {
+        clearTimeout(timer)
       }
-      return map
     } catch {
       return {}
     }

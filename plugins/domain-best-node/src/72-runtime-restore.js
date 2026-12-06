@@ -60,6 +60,7 @@
     runtime.directInjected = false
     runtime.directUser = ''
     runtime.directUserAvailable = false
+    runtime.recentRoutes.clear()
     clearCloseTimers()
     runtime.testPort = 0
     runtime.testInboundTag = ''

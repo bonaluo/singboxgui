@@ -23,8 +23,8 @@ Chrome 扩展的工具栏弹窗和后台 Service Worker **不依赖网页是否�
 ```text
 browser-extension/
 ├─ manifest.json
-├─ background.js      # 目标发现、上报转发、/override、失败域名记录
-├─ content.js         # 页面实际加载耗时采集
+├─ background.js      # 目标发现、上报转发、/override、/page、失败域名记录
+├─ content.js         # 页面实际加载耗时与资源域名采集
 ├─ popup.html
 ├─ popup.css          # 浅色/暗色两套主题、路由状态卡
 ├─ popup.js           # 服务状态、域名查询、路由状态渲染、强制直连/代理/自动
@@ -81,6 +81,7 @@ content script 在页面 `load` 后约 2.5 秒上报一次：
 - 顶部右侧是插件服务状态：绿点「服务在线 · 端口」表示已连接；红点「服务未连接」时点一下可重新检测。
 - 打开弹窗时会自动重试探测（约 1 秒），避免插件热重载或 Service Worker 冷启动的短时空窗被误判为离线；查询时如果仍是离线状态，会先重新探测一次再决定是否显示离线卡片。
 - 域名输入框：默认填当前标签页域名；如果本标签页上次加载失败，会填失败域名并显示错误。
+- 「本页域名」：弹窗顶部列出当前页面实际加载过的主域名与子资源域名（`performance` Resource Timing，最多约 30 个子域），每行显示「插件分配」与「实际」节点；不一致时加 ⚠，并在下方解释常见原因（旧连接未关闭、无可行节点回退 urltest、UDP 未接管）。点击任意一行可查询/切换该域名，列表右上角可刷新。
 - 「查询」：主卡显示路由结论、映射 / 实际链路 / 手动覆盖，以及最近一次页面加载体验（TTFB、加载耗时、子资源数）。
 - 「强制直连 / 强制代理 / 恢复自动」：调用所有在线 target 的 `/override`；当前手动覆盖的按钮会高亮。
 - 找不到插件服务时，弹窗显示排查清单（GUI/插件是否运行、体验上报开关、端口范围）与「重新检测服务」，不会只剩一行「未找到插件服务」。
@@ -93,7 +94,8 @@ content script 在页面 `load` 后约 2.5 秒上报一次：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/state?domain=<domain>` | 返回当前映射、手动覆盖、实际体验；必须带 `plugin` 字段 |
+| GET | `/state?domain=<domain>` | 返回当前映射、手动覆盖、实际体验、映射状态与最近实际链路；必须带 `plugin` 字段 |
+| GET | `/page?domains=<d1>,<d2>,...` | 批量查询本页域名（最多 100 个）：插件分配节点、映射状态（node/direct/fallback/none）、实际链路与体验；v2.4.4 新增，旧插件缺失时扩展回退为逐域名 `/state` |
 | POST | `/report` | 上报 `{domain, nav:{ttfbMs,loadMs,dclMs,transferSize}, resources:{count,bytes,maxMs,hosts}}` |
 | POST | `/override` | `{domain, mode:"auto"\|"direct"\|"proxy"}` |
 
@@ -142,5 +144,6 @@ curl -X POST "http://127.0.0.1:20125/override" \
 
 ## 版本
 
-- Chrome 扩展：`v1.1.1`
-- 首个接入插件：`plugin-domain-best-node v2.4.3+`
+- Chrome 扩展：`v1.2.0`
+- 首个接入插件：`plugin-domain-best-node v2.4.4+`
+- 兼容：插件 v2.4.3 及更早版本没有 `/page`，扩展会自动回退为逐域名 `/state`（本页列表仍可用，但没有实时实际节点与映射状态）。

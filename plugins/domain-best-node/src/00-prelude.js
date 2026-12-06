@@ -6,6 +6,9 @@
  * 实际体验反馈（v2.4.0）：Chrome 扩展等浏览器客户端把页面真实 TTFB/加载耗时
  * 上报到插件本地 HTTP 服务；直连实际体验慢会自动暂停直连并转代理，
  * 浏览器菜单也可强制当前域名直连/代理/恢复自动。
+ * 页面域名总览（v2.4.4）：扩展批量查询当前页面所有资源域名的「插件分配节点」
+ * 与「实际连接节点」；插件记录每个域名最近一次真实链路（含 UDP/未纳管连接），
+ * 方便对照 GUI 首页连接列表解释节点不一致。
  *
  * 工作原理：
  *  1. 通过 Clash API 的 /connections 观察新连接，读取 rule / chains / metadata.host，
@@ -42,7 +45,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.4.3'
+const DAO_PLUGIN_VERSION = 'v2.4.4'
 const DAO_STATS_VERSION = 2
 // 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
 const DAO_DIRECT_OUTBOUND = 'direct'
@@ -56,6 +59,10 @@ const DAO_EXPERIENCE_TOKEN = 'dao-experience-v1'
 const DAO_EXPERIENCE_DEFAULT_PORT = 20125
 const DAO_EXPERIENCE_PORT_TRIES = 10
 const DAO_EXPERIENCE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+// 浏览器扩展「本页域名」总览：一次批量查询的域名上限
+const DAO_PAGE_MAX_DOMAINS = 100
+// 运行时最近连接路由缓存条数（host → 实际链路），用于扩展显示「实际节点」
+const DAO_RECENT_ROUTE_LIMIT = 800
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24

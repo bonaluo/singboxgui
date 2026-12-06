@@ -65,6 +65,9 @@
     experienceTimer: 0,
     // 映射切换后关闭旧连接的定时器：domain -> timer
     closeTimers: new Map(),
+    // 最近观察到的真实连接链路：host -> { route, chain, chains, rule, network, at }
+    // 扩展「本页域名」总览用它显示实际节点；包括 UDP 和插件未纳管的连接
+    recentRoutes: new Map(),
 
     injected: false,
     injectedAt: 0,

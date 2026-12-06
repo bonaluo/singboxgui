@@ -2,6 +2,8 @@
 
 GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站点真实可用且最快**」的出站，并缓存结果。
 
+> v2.4.4 新增**页面域名总览**：Chrome 扩展弹窗列出当前页面所有实际加载过的域名，并显示每个域名的「插件分配节点」与「实际连接节点」；插件新增 `GET /page?domains=...` 批量接口，记录每个域名最近一次真实链路（含 UDP/未纳管连接），用于对照 GUI 首页连接列表解释节点差异。
+>
 > v2.4.0 新增**实际体验反馈**：提供独立的 Chrome 扩展（早期版本使用 ScriptCat 用户脚本），把页面真实 TTFB、加载耗时和按域聚合的资源耗时上报给插件本地 HTTP 服务；直连实际体验慢会自动暂停直连并转代理，扩展弹窗也可以把当前域名强制直连/代理/恢复自动。
 >
 > v2.4.1 修复两个实际使用问题：切回代理/自动时关闭该域名旧连接（手动强制直连不关闭，避免直连不可达时断掉仍可用的代理连接）；体验上报按 Clash API 的实际连接链路归因，不再把旧代理连接的耗时误算成直连。
@@ -15,7 +17,7 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 > v2.2.0 新增**首次连接加速**：可用性证据过期后，在 `ProvisionalTTL` 宽限期内继续沿用上次选中的节点（临时映射），后台重算完成后再切换或撤销；尚未算出结果的域名先走原规则目标闭包里的 **urltest 子组**（如「🎈 自动选择」）。v2.1.1 起采用 **available-first（可用性优先）**：先对全部候选做站点状态探测，只有新鲜 `2xx` 证据的节点才进入可行集；延迟/吞吐只在可行集内排序。没有可行节点时不固定、不按延迟猜测，回退原路由。
 
 - 插件 id：`plugin-domain-best-node`
-- 版本：`v2.4.3`
+- 版本：`v2.4.4`
 - 类型：`File`
 - 入口文件：[plugin-domain-best-node.js](plugin-domain-best-node.js)
 - 适用：GUI.for.SingBox（内置 sing-box 1.14.x 验证；仅支持 sing-box 1.14+）
@@ -46,6 +48,7 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 | 国内可直连域名自动直连 | 代理节点探测前先做一次直连探测；收到任意 HTTP 响应（含 401/403）即写直连映射，直接跳过几十个代理节点探测 |
 | 直连缓存更长 | `DirectCacheTTL` 默认 1440 分钟（24 小时），到期后台重探测，期间继续沿用直连映射 |
 | 以真实加载体验纠偏 | Chrome 扩展上报页面 TTFB/加载耗时（含按域资源耗时）；直连体验慢自动暂停直连并转代理，扩展弹窗可强制直连/代理/自动 |
+| 查看本页所有域名的节点 | 扩展采集页面实际加载的域名（主文档 + 资源），通过 `/page` 批量查询插件分配节点、映射状态、实际连接节点与体验；实际节点来自 Clash API 连接事件，含 UDP/未纳管连接 |
 | 覆盖资源/API 子域 | 上报会按 host 聚合资源耗时；主页面快但静态资源或 API 慢时，对应直连域名也会被暂停 |
 | 按实际连接归因 | 读取 Clash API 最新连接的 `chains[0]`，旧代理连接的慢体验不会误撤销直连映射 |
 | 映射切换即生效 | 切回代理/自动或自动直连成功后关闭该域名旧连接；手动强制直连不自动关闭并给出警告 |
@@ -395,7 +398,7 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 
 | 路径 | 内容 |
 |---|---|
-| `data/third/plugin-domain-best-node/state.json` | 域名缓存、测试结果、日志、归档、节点健康/熔断状态、实际体验/手动覆盖 |
+| `data/third/plugin-domain-best-node/state.json` | 域名缓存、测试结果、日志、归档、节点健康/熔断状态、实际体验/手动覆盖、最近实际连接（`lastRoute`） |
 | `data/third/plugin-domain-best-node/state.json.bak` | 上一次成功保存的备份 |
 | `data/third/plugin-domain-best-node/rulesets/rs-<slot>.json` | 每个节点的 local 规则集文件 |
 | `data/third/plugin-domain-best-node/rulesets/fb-<slot>.json` | 每个 urltest 组的先行规则集文件（v2.2.0） |
@@ -432,6 +435,8 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 
 弹窗默认填入当前标签页域名；如果本标签页上次加载失败，会填入失败域名并显示错误，所以**网站打不开时也能改回代理/自动**。手动覆盖保存在 `state.json`，重启插件后仍有效。
 
+v2.4.4 起弹窗顶部显示「本页域名」列表：主域名 + 页面 `performance` 资源里实际加载过的子域名（最多约 30 个），每行显示插件分配节点和当前连接实际节点；两者不一致会加 ⚠。点击任意一行即可查询/切换该域名。实际节点来自 Clash API `/connections` 的 `chains[0]`，并会记录 UDP/QUIC 和未纳管连接；「未知」表示当前没有活动连接且没有历史记录。列表通过 `GET /page?domains=...` 一次批量获取；旧版插件没有该接口时扩展自动回退为逐域名 `/state`。
+
 ### 3. 插件如何用这些数据
 
 - **直连慢 → 自动转代理**：直连条目的页面 TTFB ≥ `ExperienceSlowMs`（默认 800ms）或加载耗时 ≥ 3 倍阈值时，暂停直连（`ExperienceBlockMinutes`，默认 6 小时）并立即触发代理节点优化。
@@ -445,7 +450,8 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/state?domain=<domain>` | 返回当前映射、手动覆盖、实际体验 |
+| GET | `/state?domain=<domain>` | 返回当前映射、手动覆盖、实际体验、映射状态与最近实际链路 |
+| GET | `/page?domains=<d1>,<d2>,...` | 批量查询（最多 100 个域名）：每个域名的模式、状态、分配节点、映射状态、体验与真实链路；v2.4.4 新增 |
 | POST | `/report` | 上报 `{domain, nav:{ttfbMs,loadMs,dclMs,transferSize}, resources:{count,bytes,maxMs,hosts}}` |
 | POST | `/override` | `{domain, mode:"auto"\|"direct"\|"proxy"}`，来自浏览器菜单 |
 
@@ -555,6 +561,13 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 ---
 
 ## 验证记录
+
+v2.4.4 新增页面域名总览与 `/page` 批量接口（50/50 通过）：
+
+- 新增 `/page` 用例：批量返回分配节点、映射状态（node/direct/fallback/none）、实际链路（含 UDP）与未知域名状态；覆盖 `recentRoutes` 历史回退、体验上报回退、100 域名上限与空参数 400。
+- `getConnectionRoutes` 改为只依赖内核运行状态，过滤插件自身测速连接并加 2.5 秒超时，热重载/恢复 runtime 的短窗口内也能返回真实链路。
+- 连接事件记录 `entry.lastRoute` 与运行时 `recentRoutes`；扩展本页列表优先使用实时连接，其次历史记录，最后体验上报归因。
+- 扩展 v1.2.0：内容脚本按需返回本页域名；后台优先 `/page`，失败回退 `/state`；弹窗渲染分配/实际节点并在不一致时标记。
 
 v2.4.2 浏览器侧由 ScriptCat 用户脚本改为独立 Chrome MV3 扩展（插件接口与单测不变，47/47 通过）；扩展通过 `chrome://extensions` 加载已解压目录手动验证，需覆盖“站点加载失败后弹窗切换代理”的场景。
 

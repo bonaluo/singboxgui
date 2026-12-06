@@ -62,6 +62,66 @@
     return entry
   }
 
+  /** 域名当前是否已写入规则集：direct / node / fallback / none */
+  const mappingFor = (domain) => {
+    if (Array.isArray(runtime.directDomains) && runtime.directDomains.includes(domain)) return 'direct'
+    for (const list of Object.values(runtime.slotDomains || {})) {
+      if (Array.isArray(list) && list.includes(domain)) return 'node'
+    }
+    for (const list of Object.values(runtime.fallbackDomains || {})) {
+      if (Array.isArray(list) && list.includes(domain)) return 'fallback'
+    }
+    return 'none'
+  }
+
+  /** 一次性构建域名 → 映射状态索引，供批量查询使用 */
+  const collectMappedDomains = () => {
+    const map = new Map()
+    for (const list of Object.values(runtime.fallbackDomains || {})) {
+      if (Array.isArray(list)) for (const domain of list) map.set(domain, 'fallback')
+    }
+    for (const list of Object.values(runtime.slotDomains || {})) {
+      if (Array.isArray(list)) for (const domain of list) map.set(domain, 'node')
+    }
+    for (const domain of runtime.directDomains || []) map.set(domain, 'direct')
+    return map
+  }
+
+  /**
+   * 域名最近一次真实连接链路：优先 Clash API 当前连接，
+   * 其次内核连接事件缓存，最后是上一次体验上报归因的链路。
+   */
+  const actualRouteFor = (domain, liveRoutes) => {
+    const live = liveRoutes?.[domain]
+    if (live) return { ...live, live: true, source: 'live' }
+    // 连接事件缓存的最近链路：覆盖 UDP/QUIC、未纳管域名以及连接已关闭的情况
+    const recent = runtime.recentRoutes?.get(domain)
+    if (recent) return { ...recent, live: false, source: 'recent' }
+    const entry = state.domains[domain]
+    if (entry?.lastRoute) return { ...entry.lastRoute, live: false, source: 'entry' }
+    const exp = state.experience[domain]
+    if (exp?.actualChain) {
+      return {
+        route:
+          exp.actualRoute ||
+          (exp.route === 'direct' ? 'direct' : exp.route === 'proxy' ? 'proxy' : ''),
+        chain: exp.actualChain,
+        chains: [exp.actualChain],
+        rule: exp.actualRule || '',
+        network: '',
+        at: Number(exp.at) || 0,
+        live: false,
+        source: 'experience',
+      }
+    }
+    return null
+  }
+
+  const directProbeWarning = (entry) =>
+    entry?.directProbeFailedAt && Date.now() - Number(entry.directProbeFailedAt) < 30 * 60 * 1000
+      ? '最近直连探测失败，旧代理连接不会被自动关闭；新连接可能打不开'
+      : ''
+
   const experienceStateFor = (domain) => {
     const entry = state.domains[domain]
     const exp = state.experience[domain] || null
@@ -77,14 +137,41 @@
             ? 'proxy'
             : 'none',
       chosen: entry?.chosen || null,
+      status: entry?.status || 'unknown',
+      mapping: mappingFor(domain),
+      actual: actualRouteFor(domain, null),
       override: state.overrides[domain] || 'auto',
       blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
+      unavailableReason: entry?.unavailableReason || '',
+      reason: entry?.reason || '',
       experience: exp,
       actualRoute: exp?.actualRoute || '',
-      warning:
-        entry?.directProbeFailedAt && Date.now() - Number(entry.directProbeFailedAt) < 30 * 60 * 1000
-          ? '最近直连探测失败，旧代理连接不会被自动关闭；新连接可能打不开'
-          : '',
+      warning: directProbeWarning(entry),
+    }
+  }
+
+  /** 批量查询用的单域名摘要：插件分配、映射状态、实际链路、体验 */
+  const pageStateFor = (domain, liveRoutes, mapped) => {
+    const entry = state.domains[domain]
+    const exp = state.experience[domain] || null
+    const assigned =
+      entry?.mode === 'direct' || entry?.chosen === DAO_DIRECT_OUTBOUND
+        ? DAO_DIRECT_OUTBOUND
+        : entry?.chosen || null
+    return {
+      domain,
+      mode: assigned === DAO_DIRECT_OUTBOUND ? 'direct' : assigned ? 'proxy' : 'none',
+      status: entry?.status || 'unknown',
+      assigned,
+      chosen: entry?.chosen || null,
+      mapping: mapped?.get(domain) || 'none',
+      override: state.overrides[domain] || 'auto',
+      blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
+      unavailableReason: entry?.unavailableReason || '',
+      reason: entry?.reason || '',
+      experience: exp,
+      actual: actualRouteFor(domain, liveRoutes),
+      warning: directProbeWarning(entry),
     }
   }
 
@@ -325,6 +412,29 @@
       }
       const url = new URL(String(req?.url || '/'), 'http://127.0.0.1')
       const domain = normalizeHost(url.searchParams.get('domain') || '')
+      // 浏览器扩展「本页域名」总览：一次查询多个域名的分配节点、映射状态与实际链路
+      if (url.pathname === '/page' && req.method === 'GET') {
+        const raw = String(url.searchParams.get('domains') || '')
+        const domains = [
+          ...new Set(
+            raw
+              .split(',')
+              .map((item) => normalizeHost(item))
+              .filter((host) => host && !isIgnorableHost(host)),
+          ),
+        ].slice(0, DAO_PAGE_MAX_DOMAINS)
+        if (!domains.length) return experienceSend(res, 400, { ok: false, error: 'missing-domains' })
+        const liveRoutes = await getConnectionRoutes()
+        const mapped = collectMappedDomains()
+        return experienceSend(res, 200, {
+          ok: true,
+          plugin: 'plugin-domain-best-node',
+          version: DAO_PLUGIN_VERSION,
+          coreRunning: !!runtime.coreRunning,
+          injected: !!runtime.injected,
+          domains: domains.map((host) => pageStateFor(host, liveRoutes, mapped)),
+        })
+      }
       if (url.pathname === '/state' && req.method === 'GET') {
         if (!domain) return experienceSend(res, 400, { ok: false, error: 'missing-domain' })
         return experienceSend(res, 200, experienceStateFor(domain))

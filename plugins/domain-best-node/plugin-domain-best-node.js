@@ -6,6 +6,9 @@
  * 实际体验反馈（v2.4.0）：Chrome 扩展等浏览器客户端把页面真实 TTFB/加载耗时
  * 上报到插件本地 HTTP 服务；直连实际体验慢会自动暂停直连并转代理，
  * 浏览器菜单也可强制当前域名直连/代理/恢复自动。
+ * 页面域名总览（v2.4.4）：扩展批量查询当前页面所有资源域名的「插件分配节点」
+ * 与「实际连接节点」；插件记录每个域名最近一次真实链路（含 UDP/未纳管连接），
+ * 方便对照 GUI 首页连接列表解释节点不一致。
  *
  * 工作原理：
  *  1. 通过 Clash API 的 /connections 观察新连接，读取 rule / chains / metadata.host，
@@ -42,7 +45,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.4.3'
+const DAO_PLUGIN_VERSION = 'v2.4.4'
 const DAO_STATS_VERSION = 2
 // 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
 const DAO_DIRECT_OUTBOUND = 'direct'
@@ -56,6 +59,10 @@ const DAO_EXPERIENCE_TOKEN = 'dao-experience-v1'
 const DAO_EXPERIENCE_DEFAULT_PORT = 20125
 const DAO_EXPERIENCE_PORT_TRIES = 10
 const DAO_EXPERIENCE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+// 浏览器扩展「本页域名」总览：一次批量查询的域名上限
+const DAO_PAGE_MAX_DOMAINS = 100
+// 运行时最近连接路由缓存条数（host → 实际链路），用于扩展显示「实际节点」
+const DAO_RECENT_ROUTE_LIMIT = 800
 const DAO_HEALTH_URL = 'https://www.gstatic.com/generate_204'
 const DAO_MIN_BYTES = 64 * 1024
 const DAO_MAX_RESULTS = 24
@@ -231,6 +238,9 @@ export default (Plugin) => {
     experienceTimer: 0,
     // 映射切换后关闭旧连接的定时器：domain -> timer
     closeTimers: new Map(),
+    // 最近观察到的真实连接链路：host -> { route, chain, chains, rule, network, at }
+    // 扩展「本页域名」总览用它显示实际节点；包括 UDP 和插件未纳管的连接
+    recentRoutes: new Map(),
 
     injected: false,
     injectedAt: 0,
@@ -581,33 +591,53 @@ export default (Plugin) => {
     runtime.closeTimers.set(domain, timer)
   }
 
-  /** 读取 Clash API 当前连接的真实链路：host -> { route, chain, rule, start } */
+  /** 读取 Clash API 当前连接的真实链路：host -> { route, chain, chains, rule, network, start } */
   const getConnectionRoutes = async () => {
-    if (!runtime.coreRunning || !runtime.injected) return {}
+    // 只依赖内核是否运行：实际链路查询不要求本插件已完成注入，
+    // 热重载/恢复 runtime 的短窗口内也能给扩展返回真实节点。
     try {
+      const kernel = Plugins.useKernelApiStore()
+      if (!kernel?.running) return {}
       const api = getClashApi()
       if (!api) return {}
-      const res = await apiFetch('/connections')
-      if (!res.ok) return {}
-      const data = await res.json().catch(() => ({}))
-      const list = Array.isArray(data?.connections) ? data.connections : []
-      const map = {}
-      for (const conn of list) {
-        const host = normalizeHost(conn?.metadata?.host)
-        if (!host) continue
-        const leaf = String(conn?.chains?.[0] || '')
-        if (!leaf) continue
-        const start = String(conn?.start || '')
-        const prev = map[host]
-        if (prev && prev.start > start) continue
-        map[host] = {
-          route: leaf === 'direct' ? 'direct' : 'proxy',
-          chain: leaf,
-          rule: String(conn?.rule || ''),
-          start,
+      // 本地 Clash API 正常应在毫秒级返回；加超时避免 /page 或上报被挂住
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 2500)
+      try {
+        const res = await apiFetch('/connections', { signal: controller.signal })
+        if (!res.ok) return {}
+        const data = await res.json().catch(() => ({}))
+        const list = Array.isArray(data?.connections) ? data.connections : []
+        const map = {}
+        for (const conn of list) {
+          // 插件自己的测速连接（auth_user → 节点）不能当成用户实际链路
+          const connType = String(conn?.metadata?.type || '')
+          const testTag = runtime.testInboundTag
+          const isTestConn =
+            (testTag && (connType === testTag || connType.endsWith('/' + testTag))) ||
+            /\/?dao\d*-test-in$/.test(connType)
+          if (isTestConn) continue
+          const host = normalizeHost(conn?.metadata?.host)
+          if (!host) continue
+          const chains = Array.isArray(conn?.chains) ? conn.chains.filter(Boolean) : []
+          const leaf = String(chains[0] || '')
+          if (!leaf) continue
+          const start = String(conn?.start || '')
+          const prev = map[host]
+          if (prev && prev.start > start) continue
+          map[host] = {
+            route: leaf === 'direct' ? 'direct' : leaf === 'block' ? 'block' : leaf === 'dns' ? 'dns' : 'proxy',
+            chain: leaf,
+            chains: chains.slice(0, 10),
+            rule: String(conn?.rule || ''),
+            network: String(conn?.metadata?.network || 'tcp'),
+            start,
+          }
         }
+        return map
+      } finally {
+        clearTimeout(timer)
       }
-      return map
     } catch {
       return {}
     }
@@ -2769,6 +2799,66 @@ export default (Plugin) => {
     return entry
   }
 
+  /** 域名当前是否已写入规则集：direct / node / fallback / none */
+  const mappingFor = (domain) => {
+    if (Array.isArray(runtime.directDomains) && runtime.directDomains.includes(domain)) return 'direct'
+    for (const list of Object.values(runtime.slotDomains || {})) {
+      if (Array.isArray(list) && list.includes(domain)) return 'node'
+    }
+    for (const list of Object.values(runtime.fallbackDomains || {})) {
+      if (Array.isArray(list) && list.includes(domain)) return 'fallback'
+    }
+    return 'none'
+  }
+
+  /** 一次性构建域名 → 映射状态索引，供批量查询使用 */
+  const collectMappedDomains = () => {
+    const map = new Map()
+    for (const list of Object.values(runtime.fallbackDomains || {})) {
+      if (Array.isArray(list)) for (const domain of list) map.set(domain, 'fallback')
+    }
+    for (const list of Object.values(runtime.slotDomains || {})) {
+      if (Array.isArray(list)) for (const domain of list) map.set(domain, 'node')
+    }
+    for (const domain of runtime.directDomains || []) map.set(domain, 'direct')
+    return map
+  }
+
+  /**
+   * 域名最近一次真实连接链路：优先 Clash API 当前连接，
+   * 其次内核连接事件缓存，最后是上一次体验上报归因的链路。
+   */
+  const actualRouteFor = (domain, liveRoutes) => {
+    const live = liveRoutes?.[domain]
+    if (live) return { ...live, live: true, source: 'live' }
+    // 连接事件缓存的最近链路：覆盖 UDP/QUIC、未纳管域名以及连接已关闭的情况
+    const recent = runtime.recentRoutes?.get(domain)
+    if (recent) return { ...recent, live: false, source: 'recent' }
+    const entry = state.domains[domain]
+    if (entry?.lastRoute) return { ...entry.lastRoute, live: false, source: 'entry' }
+    const exp = state.experience[domain]
+    if (exp?.actualChain) {
+      return {
+        route:
+          exp.actualRoute ||
+          (exp.route === 'direct' ? 'direct' : exp.route === 'proxy' ? 'proxy' : ''),
+        chain: exp.actualChain,
+        chains: [exp.actualChain],
+        rule: exp.actualRule || '',
+        network: '',
+        at: Number(exp.at) || 0,
+        live: false,
+        source: 'experience',
+      }
+    }
+    return null
+  }
+
+  const directProbeWarning = (entry) =>
+    entry?.directProbeFailedAt && Date.now() - Number(entry.directProbeFailedAt) < 30 * 60 * 1000
+      ? '最近直连探测失败，旧代理连接不会被自动关闭；新连接可能打不开'
+      : ''
+
   const experienceStateFor = (domain) => {
     const entry = state.domains[domain]
     const exp = state.experience[domain] || null
@@ -2784,14 +2874,41 @@ export default (Plugin) => {
             ? 'proxy'
             : 'none',
       chosen: entry?.chosen || null,
+      status: entry?.status || 'unknown',
+      mapping: mappingFor(domain),
+      actual: actualRouteFor(domain, null),
       override: state.overrides[domain] || 'auto',
       blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
+      unavailableReason: entry?.unavailableReason || '',
+      reason: entry?.reason || '',
       experience: exp,
       actualRoute: exp?.actualRoute || '',
-      warning:
-        entry?.directProbeFailedAt && Date.now() - Number(entry.directProbeFailedAt) < 30 * 60 * 1000
-          ? '最近直连探测失败，旧代理连接不会被自动关闭；新连接可能打不开'
-          : '',
+      warning: directProbeWarning(entry),
+    }
+  }
+
+  /** 批量查询用的单域名摘要：插件分配、映射状态、实际链路、体验 */
+  const pageStateFor = (domain, liveRoutes, mapped) => {
+    const entry = state.domains[domain]
+    const exp = state.experience[domain] || null
+    const assigned =
+      entry?.mode === 'direct' || entry?.chosen === DAO_DIRECT_OUTBOUND
+        ? DAO_DIRECT_OUTBOUND
+        : entry?.chosen || null
+    return {
+      domain,
+      mode: assigned === DAO_DIRECT_OUTBOUND ? 'direct' : assigned ? 'proxy' : 'none',
+      status: entry?.status || 'unknown',
+      assigned,
+      chosen: entry?.chosen || null,
+      mapping: mapped?.get(domain) || 'none',
+      override: state.overrides[domain] || 'auto',
+      blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
+      unavailableReason: entry?.unavailableReason || '',
+      reason: entry?.reason || '',
+      experience: exp,
+      actual: actualRouteFor(domain, liveRoutes),
+      warning: directProbeWarning(entry),
     }
   }
 
@@ -3032,6 +3149,29 @@ export default (Plugin) => {
       }
       const url = new URL(String(req?.url || '/'), 'http://127.0.0.1')
       const domain = normalizeHost(url.searchParams.get('domain') || '')
+      // 浏览器扩展「本页域名」总览：一次查询多个域名的分配节点、映射状态与实际链路
+      if (url.pathname === '/page' && req.method === 'GET') {
+        const raw = String(url.searchParams.get('domains') || '')
+        const domains = [
+          ...new Set(
+            raw
+              .split(',')
+              .map((item) => normalizeHost(item))
+              .filter((host) => host && !isIgnorableHost(host)),
+          ),
+        ].slice(0, DAO_PAGE_MAX_DOMAINS)
+        if (!domains.length) return experienceSend(res, 400, { ok: false, error: 'missing-domains' })
+        const liveRoutes = await getConnectionRoutes()
+        const mapped = collectMappedDomains()
+        return experienceSend(res, 200, {
+          ok: true,
+          plugin: 'plugin-domain-best-node',
+          version: DAO_PLUGIN_VERSION,
+          coreRunning: !!runtime.coreRunning,
+          injected: !!runtime.injected,
+          domains: domains.map((host) => pageStateFor(host, liveRoutes, mapped)),
+        })
+      }
       if (url.pathname === '/state' && req.method === 'GET') {
         if (!domain) return experienceSend(res, 400, { ok: false, error: 'missing-domain' })
         return experienceSend(res, 200, experienceStateFor(domain))
@@ -3693,6 +3833,44 @@ export default (Plugin) => {
     return true
   }
 
+  /**
+   * 记录每个域名的最近真实链路。
+   * 用于浏览器扩展「本页域名」总览：即使该域名未纳管、是 UDP/QUIC，
+   * 或连接已经关闭，也能展示最近一次实际走的节点。
+   */
+  const recordActualRoute = (host, conn, now) => {
+    const chains = Array.isArray(conn?.chains) ? conn.chains.filter(Boolean) : []
+    const leaf = String(chains[0] || '')
+    if (!leaf) return null
+    const route = {
+      route: leaf === 'direct' ? 'direct' : leaf === 'block' ? 'block' : leaf === 'dns' ? 'dns' : 'proxy',
+      chain: leaf,
+      chains: chains.slice(0, 10),
+      rule: String(conn?.rule || ''),
+      network: String(conn?.metadata?.network || 'tcp'),
+      at: now,
+    }
+    // Map 保持插入顺序：先删后加，超出上限时淘汰最久未更新的域名
+    runtime.recentRoutes.delete(host)
+    runtime.recentRoutes.set(host, route)
+    while (runtime.recentRoutes.size > DAO_RECENT_ROUTE_LIMIT) {
+      const oldest = runtime.recentRoutes.keys().next().value
+      if (oldest === undefined) break
+      runtime.recentRoutes.delete(oldest)
+    }
+    const entry = state.domains[host]
+    if (entry) {
+      // 同一链路只刷新时间戳；链路变化时替换并保留完整 chains
+      const prev = entry.lastRoute
+      if (prev && prev.chain === route.chain && prev.rule === route.rule && prev.network === route.network) {
+        prev.at = now
+      } else {
+        entry.lastRoute = route
+      }
+    }
+    return route
+  }
+
   const handleConnections = (data) => {
     try {
       if (state.paused || !runtime.injected) return
@@ -3705,10 +3883,12 @@ export default (Plugin) => {
       for (const conn of connections) {
         const type = String(conn?.metadata?.type || '')
         if (isTestInbound(type)) continue
-        if (!config.includeUDP && String(conn?.metadata?.network || 'tcp') !== 'tcp') continue
 
         const host = normalizeHost(conn?.metadata?.host)
         if (!host || isIgnorableHost(host)) continue
+        // 先记录真实链路：UDP/未纳管连接也要能在扩展里显示实际节点
+        recordActualRoute(host, conn, now)
+        if (!config.includeUDP && String(conn?.metadata?.network || 'tcp') !== 'tcp') continue
 
         const connId = conn?.id
         let isNew = false
@@ -4829,6 +5009,7 @@ export default (Plugin) => {
     runtime.directInjected = false
     runtime.directUser = ''
     runtime.directUserAvailable = false
+    runtime.recentRoutes.clear()
     clearCloseTimers()
     runtime.testPort = 0
     runtime.testInboundTag = ''
@@ -5364,6 +5545,13 @@ export default (Plugin) => {
     if (entry.scopeInvalid) lines.push('- 链路信息：路由规则已变化，等待重新分析')
     lines.push(`- 最近命中映射：${entry.appliedAt ? new Date(entry.appliedAt).toLocaleString() : '未观察到'}`)
     if (entry.observedNode) lines.push(`- 当前实际节点：${entry.observedNode}`)
+    if (entry.lastRoute) {
+      lines.push(
+        `- 最近实际连接：${entry.lastRoute.chain || '-'}（${entry.lastRoute.network || '-'} · ${entry.lastRoute.rule || '-'} · ${
+          entry.lastRoute.at ? new Date(entry.lastRoute.at).toLocaleString() : '-'
+        }）`,
+      )
+    }
     lines.push('')
     lines.push(`### 候选与结果（${entry.results?.length || 0}）`)
     if (entry.results?.length) {
