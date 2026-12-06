@@ -10,6 +10,8 @@
 
 ## 自建插件源
 
+### GitHub 公开源
+
 GUI 的插件中心可以直接消费本仓库的发布索引：
 
 ```text
@@ -24,13 +26,47 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 
 插件 id 必须以 `plugin-` 开头，否则 GUI 的更新按钮只会重读本地文件，不会访问插件源。
 
+### Gitea 内网源（先验证，再发 GitHub）
+
+本机插件中心使用 Gitea 索引，避免 GitHub raw 的网络波动与 CDN 缓存：
+
+```text
+https://gitea.asus.internal/bonaluo/singboxgui/raw/branch/main/plugins.gitea.json
+```
+
+仓库里有两份索引，内容相同、只有产物地址不同：
+
+| 索引 | 产物地址 | 用途 |
+|---|---|---|
+| `plugins.json` | GitHub raw | GitHub 公开用户 |
+| `plugins.gitea.json` | Gitea raw | 本机/局域网插件中心 |
+
+**首次从 GitHub 源切换到 Gitea 源**（必须做一次，否则次版本更新仍会去 GitHub 下载）：
+
+1. 完全退出 GUI（托盘右键 → 退出；只关窗口不会退出进程）。
+2. 把 GUI 插件源里 `bonaluo` 的地址改成上面的 Gitea 索引 URL。
+3. 把 `data/plugins.yaml` 中 `plugin-domain-best-node` 的 `url` 改成：
+   ```text
+   https://gitea.asus.internal/bonaluo/singboxgui/raw/branch/main/plugins/domain-best-node/plugin-domain-best-node.js
+   ```
+4. 启动 GUI → 插件中心刷新插件源 → 插件详情点「更新」。
+
+> 原因：GUI 对次版本/补丁版本更新只采纳新索引的 `version/hash`，不会替换已安装条目里的 `url`；只有主版本变化才会替换整个条目。所以切换源后必须手动改一次已安装条目的 `url`。
+
+> Gitea 仓库必须是公开仓库（至少允许匿名读取），否则 GUI 无法下载索引和产物。`plugins.gitea.json` 会随公开仓库发布，内含 `gitea.asus.internal` 内网地址；如果不想暴露，可改为只在 Gitea 的专用分支维护该文件。
+
+> GUI 通过 HTTPS 访问 Gitea 时，需要把 `gitea.crt` 导入 Windows「当前用户 → 受信任的根证书颁发机构」，否则 Go 的 HTTP 客户端会报证书错误。
+
 ## 目录约定
 
 ```
 singboxgui/
-├─ plugins.json                     # 自建插件源索引（GUI 直接读取）
+├─ plugins.json                     # GitHub 公开插件源索引（GUI 直接读取）
+├─ plugins.gitea.json               # Gitea 内网插件源索引（产物地址指向 Gitea）
 ├─ scripts/
-│  └─ release.mjs                   # 计算 hash、更新 plugins.json
+│  ├─ release-config.mjs            # GitHub/Gitea 地址与索引生成常量
+│  ├─ release.mjs                   # 计算 hash、更新两份索引
+│  └─ publish.mjs                   # 构建 → 推 Gitea → 校验 → 推 GitHub
 ├─ plugins/
 │  └─ domain-best-node/             # 插件源码目录（目录名不必等于插件 id）
 │     ├─ README.md
@@ -51,15 +87,27 @@ singboxgui/
    └─ options.html / options.js / options.css  # 设置
 ```
 
-## 发布流程
+## 发布流程（Gitea 优先）
 
 1. 修改 `plugins/domain-best-node/src/` 下的源码分片；
-2. 运行 `node plugins/domain-best-node/scripts/build.mjs` 生成单文件产物；
-3. 运行 `node plugins/domain-best-node/scripts/check.mjs` 做构建校验、语法检查和测试；
-4. 运行 `node scripts/release.mjs`，脚本会读取产物版本与 sha256，更新 `plugins.json` 与 `plugins.entry.yaml`；
-5. 提交并推送。GUI 端刷新插件源后即可看到新版本。
+2. 运行 `node scripts/publish.mjs`：
+   - 构建产物并运行 `check.mjs`（语法、宿主加载冒烟、回归测试）；
+   - 生成 `plugins.json`（GitHub 源）与 `plugins.gitea.json`（Gitea 源），并校验两份索引；
+   - 提交发布产物；
+   - 推送到 Gitea `main`；
+   - 从 Gitea 拉取索引与产物，核对 `version/hash/sha256`；
+   - 暂停，等你在 GUI 插件中心刷新并确认更新成功；
+   - 按 Enter 后推送 GitHub `main`。
+3. 只想更新索引、不推送时：`node scripts/release.mjs`。
 
-`plugins.json` 中的 `url` 指向 `main` 分支的构建产物，因此发布前必须先把改动合并到 `main` 并推送。
+常用选项：
+
+- `--yes`：跳过 GUI 人工确认，校验通过后直接推 GitHub；
+- `--dry-run`：只打印发布计划；
+- `--skip-build`：跳过构建/测试（仍生成索引）；
+- `--allow-dirty`：允许发布产物以外有未提交改动（那些改动不会被提交）。
+
+Gitea 地址默认 `https://gitea.asus.internal`，可用 `GITEA_ORIGIN` 覆盖。两份索引中的产物地址都指向 `main`，所以发布前必须先提交并推送对应分支。
 
 ## 手动安装（备用）
 

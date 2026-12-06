@@ -241,13 +241,21 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 
 ### 方式一：从自建插件源安装（推荐）
 
-在 GUI「插件」页 → 右上角设置（插件源）中添加：
+GitHub 公开源（GUI「插件」页 → 右上角设置 → 插件源）：
 
 ```text
 https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 ```
 
+本机/局域网 Gitea 源（产物也从 Gitea 下载，避免 GitHub raw 波动）：
+
+```text
+https://gitea.asus.internal/bonaluo/singboxgui/raw/branch/main/plugins.gitea.json
+```
+
 刷新插件源后，在插件中心找到「域名最优节点」，点「添加」。GUI 会下载构建产物到 `data/plugins/plugin-domain-best-node.js`，并写入插件条目。
+
+> 从 GitHub 源首次切换到 Gitea 源时，GUI 对次版本/补丁版本更新只更新 `version/hash`，不会替换已安装条目的 `url`。请完全退出 GUI 后，把 `data/plugins.yaml` 中该插件的 `url` 改为 Gitea 产物地址，再启动、刷新插件源并更新。
 
 ### 方式二：手动安装
 
@@ -269,6 +277,8 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 ### 升级
 
 推荐在插件中心先刷新插件源，再在插件详情点「更新」；GUI 会按 `version/hash` 下载新 js 并热重载代码。
+
+发布流程见仓库根目录 README「发布流程（Gitea 优先）」：先推 Gitea 并验证，确认 GUI 更新成功后再推 GitHub。
 
 手动升级：
 
