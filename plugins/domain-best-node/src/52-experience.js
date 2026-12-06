@@ -281,6 +281,127 @@
     return true
   }
 
+  /**
+   * webRequest 的 host 统计是整页累计的。用上一份报告快照求增量，
+   * 只把「上次报告之后新完成的请求」归因到当前实际链路。
+   * 聚合被清空/重置（总数变小）时按全量处理。
+   */
+  const resourceWebDelta = (previous, current) => {
+    const prev = previous && typeof previous === 'object' ? previous : null
+    const currentRequests = Number(current.requests) || 0
+    if (!prev || currentRequests < (Number(prev.requests) || 0)) {
+      return { ...current, reset: true }
+    }
+    const prevStatuses = prev.statuses && typeof prev.statuses === 'object' ? prev.statuses : {}
+    const statuses = {}
+    for (const [status, count] of Object.entries(current.statuses || {})) {
+      const diff = (Number(count) || 0) - (Number(prevStatuses[status]) || 0)
+      if (diff > 0) statuses[status] = diff
+    }
+    return {
+      requests: Math.max(0, currentRequests - (Number(prev.requests) || 0)),
+      cached: Math.max(0, (Number(current.cached) || 0) - (Number(prev.cached) || 0)),
+      failedNetwork: Math.max(
+        0,
+        (Number(current.failedNetwork) || 0) - (Number(prev.failedNetwork) || 0),
+      ),
+      statuses,
+      reset: false,
+    }
+  }
+
+  /**
+   * 把体验记录里已经保存的真实请求结果回填成 extension_real 证据。
+   * 报告到达时资源域可能还没抢到纳管名额，真实 2xx 只留在 state.experience；
+   * 后续纳管（周期扫描长尾）或重算时用这里补写，避免被 CDN 反爬的探测结果覆盖成「无可行节点」。
+   */
+  const seedExperienceEvidence = (host, entry, chain, exp, settings, now = Date.now()) => {
+    if (!settings?.experienceRealEvidence || !host || !entry || !exp || !chain) return false
+    if (!Array.isArray(entry.candidates) || !entry.candidates.includes(chain)) return false
+    // 报告到达时已经按「当前实际链路 + 本报告增量」算出的证据优先；
+    // 这比事后从整页累计状态里再推导更可靠，不会把旧节点的 2xx 算到新节点头上。
+    if (exp.pendingEvidence && !evidenceFresh(exp.pendingEvidence.ev, now)) {
+      delete exp.pendingEvidence
+    }
+    const pending = exp.pendingEvidence || exp.lastEvidence
+    if (
+      pending?.chain &&
+      pending.ev &&
+      evidenceFresh(pending.ev, now) &&
+      entry.candidates.includes(pending.chain)
+    ) {
+      const applied = applyExtensionEvidence(host, pending.chain, pending.ev, settings)
+      if (applied) {
+        const realMs = Number(exp.ttfbP50Ms) || Number(exp.realTtfbMs) || Number(exp.ttfbMs)
+        rememberRealTtfb(entry, pending.chain, realMs, host, exp.sampleUrl || '')
+        return true
+      }
+    }
+    // 旧版状态没有第一请求时间/来源，无法确认归因：只走上面的 pending 证据
+    const firstAt = Number(exp.firstAt) || 0
+    const source = String(exp.actualSource || '')
+    if (!firstAt || !['live', 'recent'].includes(source)) return false
+    if (entry.appliedAt && Number(entry.appliedAt) > firstAt) return false
+    const routeAt = Number(exp.routeAt) || 0
+    if (
+      source === 'recent' &&
+      (!routeAt ||
+        routeAt < firstAt - 10 * 60 * 1000 ||
+        routeAt > (Number(exp.at) || now) + 5000)
+    ) {
+      return false
+    }
+    const at = Number(exp.lastRequestAt) || Number(exp.at) || now
+    const statuses =
+      exp.webStatuses && typeof exp.webStatuses === 'object' ? exp.webStatuses : null
+    const webKnown = statuses
+      ? Object.values(statuses).reduce((sum, value) => sum + (Number(value) || 0), 0)
+      : 0
+    const sampleStatus = Number(exp.sampleStatus) || 0
+    let http = null
+    if (webKnown > 0) {
+      // webRequest 的状态是跨域最可靠的证据：requests 含缓存/失败，statuses 只含真实完成。
+      // 缓存命中不参与 consensus/single 的请求数判定。
+      http = {
+        requests: Math.max(1, webKnown + (Number(exp.webFailed) || 0)),
+        cached: 0,
+        failedNetwork: Number(exp.webFailed) || 0,
+        statuses,
+      }
+    } else if (sampleStatus > 0 && String(exp.sampleDeliveryType || '') !== 'cache') {
+      // 跨域 Resource Timing 的 transferSize 常为 0；用 TTFB/耗时/请求数证明确实收到过响应。
+      // deliveryType=cache 表示完全来自缓存，不能证明节点当前可达。
+      const observed =
+        Number(exp.sampleTtfbMs) > 0 ||
+        Number(exp.sampleDurationMs) > 0 ||
+        Number(exp.ttfbP50Ms) > 0 ||
+        Number(exp.ttfbMs) > 0 ||
+        Number(exp.loadMs) > 0 ||
+        Number(exp.resourceCount) > 0
+      if (observed) {
+        http = { requests: 1, cached: 0, failedNetwork: 0, statuses: { [String(sampleStatus)]: 1 } }
+      }
+    }
+    if (!http) return false
+    const pinned =
+      entry.chosen === chain &&
+      mappingFor(host) === 'node' &&
+      Number(entry.appliedAt || 0) <= firstAt
+    const requests = Math.max(1, Number(http.requests) || 1)
+    const quality = pinned ? 'pinned' : requests >= 2 ? 'consensus' : 'single'
+    const evidence = deriveResourceConsensus(http, quality, at)
+    if (!evidence || !evidenceFresh(evidence, now)) return false
+    const applied = applyExtensionEvidence(host, chain, evidence, settings)
+    if (applied) {
+      const realMs =
+        Number(exp.ttfbP50Ms) ||
+        Number(exp.realTtfbMs) ||
+        Number(exp.ttfbMs)
+      rememberRealTtfb(entry, chain, realMs, host, exp.sampleUrl || '')
+    }
+    return applied
+  }
+
   /** 实际体验上报：直连慢 → 暂停直连并转代理；代理慢 → 重新挑节点 */
   const handleExperienceReport = async (payload) => {
     try {
@@ -306,14 +427,22 @@
       const incomingHosts =
         (Array.isArray(payload?.resources?.hosts) ? payload.resources.hosts.length : 0) +
         (Array.isArray(payload?.net?.hosts) ? payload.net.hosts.length : 0)
+      // 同一页面会多次补报（视频分片晚到）：请求总数增加也算「更丰富」，
+      // 否则 15 秒去重窗口会把新完成的请求状态丢掉。
+      const incomingRequests = (Array.isArray(payload?.net?.hosts) ? payload.net.hosts : []).reduce(
+        (sum, item) => sum + (Number(item?.requests) || 0),
+        0,
+      )
       const duplicateReport =
         reportId &&
         exp.lastReportId === reportId &&
         now - (Number(exp.lastReportAt) || 0) < 15000
       if (duplicateReport) {
         const previousHosts = Number(exp.lastReportHosts) || 0
+        const previousRequests = Number(exp.lastReportRequests) || 0
         const richer =
           incomingHosts > previousHosts ||
+          incomingRequests > previousRequests ||
           (incomingHosts === previousHosts &&
             incomingKind === 'content' &&
             exp.lastReportKind !== 'content')
@@ -325,6 +454,7 @@
         exp.lastReportId = reportId
         exp.lastReportAt = now
         exp.lastReportHosts = incomingHosts
+        exp.lastReportRequests = incomingRequests
         exp.lastReportKind = incomingKind
       }
       const entry = state.domains[domain]
@@ -445,45 +575,53 @@
       const slow =
         (Number.isFinite(ttfbMs) && ttfbMs >= settings.experienceSlowMs) ||
         (Number.isFinite(loadMs) && loadMs >= settings.experienceSlowMs * 3)
+      // 同一导航会被扩展多次补报（视频分片晚到）：慢体验只按导航计一次，
+      // 否则每个补报都会累加 proxySlowCount，慢页面每 ~30 秒就被强制重算。
+      const slowNavKey = Number(navStartAt) || 0
+      const repeatedNav =
+        slowNavKey > 0 && Number(exp.lastSlowNavStartAt) === slowNavKey
+      if (slowNavKey > 0) exp.lastSlowNavStartAt = slowNavKey
       let action = 'recorded'
-      if (route === 'direct' && slow && state.overrides[domain] !== 'direct') {
-        // 一次实际体验慢就转代理；用户仍可在浏览器菜单里强制直连
-        exp.blockDirectUntil = now + settings.experienceBlockMs
-        exp.slowCount = 0
-        if (entry && (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND)) {
-          demoteDirectEntry(domain, entry)
-          entry.status = 'pending'
-          entry.reason = `实际体验慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），已暂停直连并转代理`
-          entry.refreshing = true
-          if (entry.scope?.outbound) {
-            enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-slow' })
+      if (!repeatedNav) {
+        if (route === 'direct' && slow && state.overrides[domain] !== 'direct') {
+          // 一次实际体验慢就转代理；用户仍可在浏览器菜单里强制直连
+          exp.blockDirectUntil = now + settings.experienceBlockMs
+          exp.slowCount = 0
+          if (entry && (entry.mode === 'direct' || entry.chosen === DAO_DIRECT_OUTBOUND)) {
+            demoteDirectEntry(domain, entry)
+            entry.status = 'pending'
+            entry.reason = `实际体验慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），已暂停直连并转代理`
+            entry.refreshing = true
+            if (entry.scope?.outbound) {
+              enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-slow' })
+            }
+            scheduleSave()
+            log(
+              'info',
+              `实际体验 ${domain} 直连过慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），已暂停直连并转代理`,
+            )
+            action = 'demoted'
+          } else {
+            log('info', `实际体验 ${domain} 直连过慢，已记录；下次计算转代理`)
+            action = 'blocked'
           }
-          scheduleSave()
-          log(
-            'info',
-            `实际体验 ${domain} 直连过慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），已暂停直连并转代理`,
-          )
-          action = 'demoted'
+        } else if (route === 'proxy' && slow && state.overrides[domain] !== 'direct') {
+          exp.proxySlowCount = (Number(exp.proxySlowCount) || 0) + 1
+          if (exp.proxySlowCount >= 2 && entry && !entry.refreshing && entry.scope?.outbound) {
+            exp.proxySlowCount = 0
+            entry.expiresAt = 0
+            entry.refreshing = true
+            enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-proxy-slow' })
+            log(
+              'info',
+              `实际体验 ${domain} 代理加载过慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），重新挑选节点`,
+            )
+            action = 'reprobe'
+          }
         } else {
-          log('info', `实际体验 ${domain} 直连过慢，已记录；下次计算转代理`)
-          action = 'blocked'
-        }
-      } else if (route === 'proxy' && slow && state.overrides[domain] !== 'direct') {
-        exp.proxySlowCount = (Number(exp.proxySlowCount) || 0) + 1
-        if (exp.proxySlowCount >= 2 && entry && !entry.refreshing && entry.scope?.outbound) {
+          exp.slowCount = 0
           exp.proxySlowCount = 0
-          entry.expiresAt = 0
-          entry.refreshing = true
-          enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-proxy-slow' })
-          log(
-            'info',
-            `实际体验 ${domain} 代理加载过慢（TTFB ${exp.ttfbMs ?? '-'}ms / 加载 ${exp.loadMs ?? '-'}ms），重新挑选节点`,
-          )
-          action = 'reprobe'
         }
-      } else {
-        exp.slowCount = 0
-        exp.proxySlowCount = 0
       }
       state.experience[domain] = exp
       // 页面资源的按域聚合：content 的 Resource Timing 与 webRequest 的 net.hosts 合并
@@ -510,7 +648,7 @@
         const contentHost = pair.content && typeof pair.content === 'object' ? pair.content : {}
         const netHost = pair.net && typeof pair.net === 'object' ? pair.net : {}
         const maxTtfb = Number(contentHost.maxTtfbMs) || Number(netHost.ttfbP50Ms) || 0
-        const maxMs = Number(contentHost.maxMs) || Number(netHost.durationMs) || 0
+        const maxMs = Number(contentHost.maxMs) || Number(netHost.durationP50Ms) || 0
         const count = Number(contentHost.count) || Number(netHost.requests) || 0
         const bytes = Number(contentHost.bytes) || 0
         const sampleUrl = String(contentHost.sampleUrl || netHost.sampleUrl || '')
@@ -529,6 +667,8 @@
         hostExp.actualChain = displayRoute?.chain || ''
         hostExp.actualRule = displayRoute?.rule || ''
         hostExp.actualSource = displayRoute?.source || ''
+        hostExp.routeAt = Number(displayRoute?.at) || 0
+        hostExp.firstAt = firstAt
         hostExp.resource = true
         hostExp.ttfbMs = Number.isFinite(maxTtfb) && maxTtfb >= 0 ? Math.round(maxTtfb) : null
         hostExp.loadMs = Number.isFinite(maxMs) && maxMs >= 0 ? Math.round(maxMs) : null
@@ -537,8 +677,15 @@
         hostExp.sampleUrl = sampleUrl
         hostExp.sampleType = sampleType
         hostExp.sampleStatus = sampleStatus
+        hostExp.sampleDeliveryType = String(contentHost.sampleDeliveryType || '')
+        hostExp.sampleTtfbMs = Number(contentHost.sampleTtfbMs) || 0
+        hostExp.sampleDurationMs = Number(contentHost.sampleDurationMs) || 0
+        hostExp.sampleAt = Number(contentHost.sampleAt) || 0
+        hostExp.lastRequestAt = Number(netHost.lastAt) || Number(contentHost.sampleAt) || 0
+        hostExp.ttfbP50Ms = Number(netHost.ttfbP50Ms) || 0
         hostExp.webRequests = Number(netHost.requests) || 0
         hostExp.webFailed = Number(netHost.failedNetwork) || 0
+        hostExp.webCached = Number(netHost.cached) || 0
         hostExp.webStatuses = netHost.statuses && typeof netHost.statuses === 'object' ? netHost.statuses : null
 
         let hostEntry = state.domains[host]
@@ -602,36 +749,142 @@
           if (hostEntry?.origin === 'resource' && hostEntry.onboardedAt === now) onboardedInReport += 1
         }
 
-        if (settings.experienceRealEvidence && routeForEvidence && hostEntry) {
+        // webRequest 的 statuses 是整页累计的：用上一份快照求增量，
+        // 只把「上次报告之后新完成的请求」归因到当前实际链路。
+        const netStatuses =
+          netHost.statuses && typeof netHost.statuses === 'object' ? netHost.statuses : null
+        const netRequests = Number(netHost.requests) || 0
+        const netCached = Number(netHost.cached) || 0
+        const netFailures = Number(netHost.failedNetwork) || 0
+        const netKnown = netStatuses
+          ? Object.values(netStatuses).reduce((sum, value) => sum + (Number(value) || 0), 0)
+          : 0
+        const hasNetData = netRequests > 0 || netKnown > 0 || netFailures > 0
+        const sampleObserved =
+          Number(contentHost.sampleTtfbMs) > 0 ||
+          Number(contentHost.sampleDurationMs) > 0 ||
+          Number(contentHost.maxMs) > 0
+        let http = null
+        let quality = ''
+        let evidenceAt = now
+        // 增量证据的窗口起点；0 表示按 firstAt 归因（新导航/内容样本）
+        let evidenceWindowStart = 0
+        if (hasNetData) {
+          const previousSnapshot =
+            hostExp.webSnapshot && typeof hostExp.webSnapshot === 'object'
+              ? hostExp.webSnapshot
+              : null
+          const delta = resourceWebDelta(previousSnapshot, {
+            at: now,
+            requests: netRequests,
+            cached: netCached,
+            failedNetwork: netFailures,
+            statuses: netStatuses || {},
+          })
+          const deltaKnown = Object.values(delta.statuses || {}).reduce(
+            (sum, value) => sum + (Number(value) || 0),
+            0,
+          )
+          if (deltaKnown > 0 || delta.failedNetwork > 0) {
+            // 缓存命中不参与归因：1 条真实 200 + 1 条缓存仍应是 single，而不是因 requests>=2 被当成 consensus 丢掉
+            const evidenceRequests = Math.max(
+              1,
+              deltaKnown + (Number(delta.failedNetwork) || 0),
+            )
+            if (
+              !delta.reset &&
+              hostEntry?.appliedAt &&
+              previousSnapshot &&
+              Number(hostEntry.appliedAt) > Number(previousSnapshot.at)
+            ) {
+              // 增量窗口内映射发生过切换：新请求可能来自不同链路，本轮不归因
+              http = null
+            } else {
+              http = {
+                requests: evidenceRequests,
+                cached: 0,
+                failedNetwork: Number(delta.failedNetwork) || 0,
+                statuses: delta.statuses,
+              }
+              quality = evidenceRequests >= 2 ? 'consensus' : 'single'
+              evidenceAt = Number(netHost.lastAt) || now
+              evidenceWindowStart = delta.reset ? 0 : Number(previousSnapshot?.at) || 0
+            }
+          }
+          hostExp.webSnapshot = {
+            at: now,
+            requests: netRequests,
+            cached: netCached,
+            failedNetwork: netFailures,
+            statuses: netStatuses ? { ...netStatuses } : {},
+          }
+        }
+        const sampleAt = Number(contentHost.sampleAt) || now
+        const sampleKey = `${sampleUrl}|${sampleStatus}|${sampleAt}`
+        const sampleUnused = hostExp.lastSampleEvidenceKey !== sampleKey
+        if (
+          !http &&
+          sampleUnused &&
+          sampleStatus > 0 &&
+          String(contentHost.sampleDeliveryType || '') !== 'cache' &&
+          sampleObserved
+        ) {
+          if (!hostEntry?.appliedAt || Number(hostEntry.appliedAt) <= sampleAt) {
+            http = {
+              requests: 1,
+              cached: 0,
+              failedNetwork: 0,
+              statuses: { [String(sampleStatus)]: 1 },
+            }
+            quality = 'single'
+            evidenceAt = sampleAt
+            evidenceWindowStart = 0
+          }
+          hostExp.lastSampleEvidenceKey = sampleKey
+        } else if (http && sampleStatus > 0) {
+          // webRequest 增量已覆盖同一份样本：标记消费，避免换链路后被重复归因
+          hostExp.lastSampleEvidenceKey = sampleKey
+        }
+        if (settings.experienceRealEvidence && routeForEvidence && http) {
           const pinned =
+            !!hostEntry &&
             hostEntry.chosen === routeForEvidence.chain &&
             mappingFor(host) === 'node' &&
-            (!hostEntry.appliedAt || Number(hostEntry.appliedAt) <= firstAt)
-          const requests = Number(netHost.requests) || 0
-          const single =
-            (requests === 1 && !Number(netHost.cached)) || (!requests && sampleStatus > 0)
-          const consensus = requests >= 2
-          const quality = pinned ? 'pinned' : single ? 'single' : consensus ? 'consensus' : ''
-          const http =
-            netHost.statuses && typeof netHost.statuses === 'object'
-              ? netHost
-              : sampleStatus && Number(contentHost.sampleBytes) > 0
-                ? {
-                    requests: 1,
-                    cached: 0,
-                    failedNetwork: 0,
-                    statuses: { [String(sampleStatus)]: 1 },
-                  }
-                : null
-          const ev = quality ? deriveResourceConsensus(http, quality, now) : null
-          if (ev) {
-            const applied = applyExtensionEvidence(host, routeForEvidence.chain, ev, settings)
-            if (applied && hostEntry.candidates?.includes(routeForEvidence.chain)) {
-              const realMs = Number(
-                netHost.ttfbP50Ms ?? contentHost.sampleTtfbMs ?? contentHost.maxTtfbMs,
+            (evidenceWindowStart > 0
+              ? Number(hostEntry.appliedAt || 0) <= evidenceWindowStart
+              : Number(hostEntry.appliedAt || 0) <= firstAt)
+          const ev = deriveResourceConsensus(
+            http,
+            pinned ? 'pinned' : quality,
+            evidenceAt,
+          )
+          if (ev && evidenceFresh(ev, now)) {
+            const evidence = {
+              chain: routeForEvidence.chain,
+              ev,
+              firstAt,
+              at: evidenceAt,
+            }
+            hostExp.lastEvidence = evidence
+            if (hostEntry) {
+              const applied = applyExtensionEvidence(
+                host,
+                routeForEvidence.chain,
+                ev,
+                settings,
               )
-              rememberRealTtfb(hostEntry, routeForEvidence.chain, realMs, host, sampleUrl)
-              hostExp.realTtfbMs = Number.isFinite(realMs) && realMs > 0 ? Math.round(realMs) : null
+              if (applied && hostEntry.candidates?.includes(routeForEvidence.chain)) {
+                const realMs = Number(
+                  netHost.ttfbP50Ms ?? contentHost.sampleTtfbMs ?? contentHost.maxTtfbMs,
+                )
+                rememberRealTtfb(hostEntry, routeForEvidence.chain, realMs, host, sampleUrl)
+                hostExp.realTtfbMs =
+                  Number.isFinite(realMs) && realMs > 0 ? Math.round(realMs) : null
+              }
+            } else {
+              // 条目还没建立（配额/预算）：先把本次按当前链路算出的证据存下来，
+              // 长尾纳管时直接使用，避免事后从累计状态里错误归因。
+              hostExp.pendingEvidence = evidence
             }
           }
         }

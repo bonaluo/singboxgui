@@ -56,6 +56,11 @@
       if (st >= 300 && st < 400) {
         return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_redirect' }
       }
+      // 其余 4xx（如 Pornhub CDN 的 470、反爬常见的 412/418）：
+      // 既不能证明节点可用，也不能证明节点不可用，按 ambiguous 处理，避免落成 unknown 后被当成「证据不足」。
+      if (st >= 400 && st < 500) {
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_rejected' }
+      }
     }
     if (st === 400) {
       return { failureClass: 'probe_path_invalid', confidence: 'low', source, status: st, reason: 'probe_path_invalid' }
@@ -152,6 +157,15 @@
     if (!newEv) return oldEv
     if (!evidenceFresh(oldEv)) return newEv
     if (String(newEv.class) === 'local_error') return oldEv
+    // 更晚的真实 2xx 可以救回旧的高置信度 blocked：否则节点恢复后会被 30 分钟 TTL 压住
+    if (
+      newEv.class === 'ok' &&
+      oldEv.class === 'blocked' &&
+      Number(newEv.at) > Number(oldEv.at) &&
+      evidenceFresh(newEv)
+    ) {
+      return newEv
+    }
     if (newEv.class === 'blocked' && newEv.confidence !== 'low' && Number(newEv.at) >= Number(oldEv.at)) {
       return newEv
     }
@@ -213,7 +227,11 @@
     if (!known && !network) return null
 
     if (quality === 'pinned') {
-      if (ok >= 2 && blocked === 0 && pathInvalid === 0 && server === 0 && network === 0) {
+      // 浏览器经已固定的链路真实加载成功：多数 2xx 即为高置信度证据。
+      // 路径无效（400/404）和服务端错误（429/5xx）是资源/站点问题，不归因节点；
+      // 只有 blocked/network 才算节点的硬失败，且必须少于成功数。
+      const hard = blocked + network
+      if (ok >= 2 && ok > hard) {
         return makeEvidence('ok', 'high', 'extension_real', 200, 'real_resource_ok', now)
       }
       if (ok === 1 && known === 1 && network === 0) {
@@ -239,8 +257,11 @@
 
     // 多请求且尚未固定映射：只用同一实际链路上的域名级共识，证据记为 medium。
     // CDN 反爬会让 real_path_probe 返回 410/412/470，此时浏览器真实 2xx 是唯一可靠证据。
+    // 视频分片请求常混有 404/416 或个别网络失败，用「2xx 占多数且多于硬失败」判定，
+    // 单条 4xx/5xx 永远不会单独形成证据。
     if (quality === 'consensus') {
-      if (requests >= 2 && ok >= 2 && blocked === 0 && pathInvalid === 0 && server === 0 && network === 0) {
+      const hard = blocked + network
+      if (requests >= 2 && ok >= 2 && ok > hard) {
         return makeEvidence('ok', 'medium', 'extension_real', 200, 'real_resource_ok_consensus', now)
       }
       if (requests >= 2 && blocked >= 2 && blocked === known && ok === 0) {

@@ -230,6 +230,24 @@ const main = async () => {
   if (status && !ALLOW_DIRTY) {
     throw new Error('工作区有未提交改动。请先提交，或加 --allow-dirty（脚本只会提交发布产物）。')
   }
+  if (ALLOW_DIRTY) {
+    // --allow-dirty 只能放过与产物无关的改动。src/扩展/测试/构建脚本会被产物引用，
+    // 如果它们未提交就发布，远端会出现“产物 v2.5.3、源码 v2.5.2”，CI 必然失败。
+    const sourceDirty = gitCapture([
+      'status',
+      '--porcelain',
+      '--',
+      'plugins/domain-best-node/src',
+      'plugins/domain-best-node/scripts',
+      'plugins/domain-best-node/tests',
+      'browser-extension',
+    ])
+    if (sourceDirty) {
+      throw new Error(
+        '--allow-dirty 不允许带着未提交的插件源码/扩展/测试/构建脚本发布；请先提交这些改动。',
+      )
+    }
+  }
 
   const staged = gitCapture(['diff', '--cached', '--name-only'])
   if (staged) {

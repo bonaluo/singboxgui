@@ -4,12 +4,21 @@
   if (window.top !== window) return
   const Shared = globalThis.DaoShared
   const REPORT_DELAY_MS = 2500
+  // 视频分片/播放器 API 往往在 load 之后才发出：继续轮询 Resource Timing，
+  // 有新资源就补报，让插件收得到晚到的 XHR 状态证据。
+  // 轮询间隔大于插件的 15 秒去重窗口，避免补报被判 duplicate。
+  const REPORT_POLL_MS = 20000
+  const REPORT_WINDOW_MS = 15 * 60 * 1000
   const MAX_HOSTS = 30
-  let reported = false
+  const RESOURCE_BUFFER_SIZE = 4000
+  let reportTimer = 0
+  let reportStartedAt = 0
+  let reportedResources = -1
+  let reportSeq = 0
 
   // 重型页面的 Resource Timing 默认约 250 条，扩容后能保留更多资源样本
   try {
-    performance.setResourceTimingBufferSize(1000)
+    performance.setResourceTimingBufferSize(RESOURCE_BUFFER_SIZE)
   } catch {}
 
   const isBadHost = (host) => {
@@ -48,6 +57,7 @@
         sampleUrl: '',
         sampleType: '',
         sampleStatus: 0,
+        sampleDeliveryType: '',
         sampleTtfbMs: 0,
         sampleDurationMs: 0,
         sampleBytes: 0,
@@ -75,6 +85,13 @@
           existing.sampleUrl = sampleUrl
           existing.sampleType = sampleType
           existing.sampleStatus = sampleStatus
+          existing.sampleDeliveryType = String(item.deliveryType || '')
+          // 证据新鲜度按真实响应结束时间算，而不是按报告到达时间
+          existing.sampleAt = Math.round(
+            performance.timeOrigin +
+              (Number(item.responseEnd) ||
+                (Number(item.startTime) || 0) + (Number(item.duration) || 0)),
+          )
           existing.sampleTtfbMs = Math.round(ttfb)
           existing.sampleDurationMs = Math.round(Number(item.duration) || 0)
           existing.sampleBytes = Number(item.transferSize) || 0
@@ -179,22 +196,31 @@
     })
   } catch {}
 
-  const reportExperience = () => {
-    if (reported) return
-    reported = true
-    if (!/^https?:$/.test(location.protocol)) return
-    if (isBadHost(location.hostname)) return
+  const resourceEntryCount = () => {
+    try {
+      return (performance.getEntriesByType('resource') || []).length
+    } catch {
+      return 0
+    }
+  }
+
+  const sendExperienceReport = (force = false) => {
+    if (!/^https?:$/.test(location.protocol)) return false
+    if (isBadHost(location.hostname)) return false
+    const resourceCount = resourceEntryCount()
+    if (!force && resourceCount <= reportedResources) return false
     let nav = null
     try {
       nav = performance.getEntriesByType('navigation')?.[0] || null
     } catch {
       nav = null
     }
-    if (!nav) return
+    if (!nav) return false
     const navStatus = Number(nav.responseStatus) || 0
     const payload = {
       schema: 2,
       reportKind: 'content',
+      seq: (reportSeq += 1),
       domain: location.hostname,
       url: location.origin + location.pathname,
       nav: {
@@ -214,11 +240,47 @@
     try {
       chrome.runtime.sendMessage({ type: 'report', payload }).catch(() => {})
     } catch {}
+    reportedResources = resourceCount
+    return true
+  }
+
+  const pollExperienceReport = () => {
+    if (Date.now() - reportStartedAt > REPORT_WINDOW_MS) return
+    sendExperienceReport(false)
+    reportTimer = setTimeout(pollExperienceReport, REPORT_POLL_MS)
+  }
+
+  const startExperienceReports = () => {
+    if (reportStartedAt) return
+    reportStartedAt = Date.now()
+    sendExperienceReport(true)
+    reportTimer = setTimeout(pollExperienceReport, REPORT_POLL_MS)
   }
 
   if (document.readyState === 'complete') {
-    setTimeout(reportExperience, REPORT_DELAY_MS)
+    setTimeout(startExperienceReports, REPORT_DELAY_MS)
   } else {
-    window.addEventListener('load', () => setTimeout(reportExperience, REPORT_DELAY_MS), { once: true })
+    window.addEventListener('load', () => setTimeout(startExperienceReports, REPORT_DELAY_MS), { once: true })
   }
+
+  // 缓冲满时先补报再清空，否则条目数停在上限，后续分片永远不会再触发补报
+  try {
+    performance.onresourcetimingbufferfull = () => {
+      sendExperienceReport(true)
+      try {
+        performance.clearResourceTimings()
+      } catch {}
+      reportedResources = 0
+    }
+  } catch {}
+
+  // 页面隐藏/卸载时补一份：晚到的视频分片可能刚好在这之前完成
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (document.visibilityState === 'hidden') sendExperienceReport(true)
+    },
+    { capture: true },
+  )
+  window.addEventListener('pagehide', () => sendExperienceReport(true), { capture: true })
 })()

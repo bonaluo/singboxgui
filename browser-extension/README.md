@@ -71,7 +71,7 @@ const TARGETS = [
 
 ## 上报内容
 
-content script 在页面 `load` 后约 2.5 秒上报一次；background 在转发前用 webRequest 聚合补充真实状态：
+content script 在页面 `load` 后约 2.5 秒先上报一次，随后每 20 秒检查 Resource Timing，有新资源（如视频 m3u8/分片）就补报，最多持续 15 分钟；缓冲满或页面隐藏/卸载时也会补报。background 在每次转发前用 webRequest 聚合补充真实状态（聚合保留 10 分钟，并在每次上报时续期）：
 
 - Navigation Timing：TTFB、DOMContentLoaded、load、transferSize、HTTP 状态、开始时间；
 - Resource Timing：按 host 聚合的请求数、字节数、最大 TTFB、最大耗时（最多 30 个 host）；
@@ -185,7 +185,7 @@ curl -X POST "http://127.0.0.1:20125/override" \
 
 ## 版本
 
-- Chrome 扩展：`v1.4.2`（v1.4.2 起 `webRequest` 采集包含 XMLHttpRequest/fetch）
+- Chrome 扩展：`v1.4.3`（v1.4.2 起 `webRequest` 采集包含 XMLHttpRequest/fetch；v1.4.3 起页面加载后继续补报晚到资源，webRequest 聚合保留 10 分钟）
 - 首个接入插件：`plugin-domain-best-node v2.5.0+`
 - 兼容：插件 v2.4.3 及更早版本没有 `/page`，扩展会自动回退为逐域名 `/state`（本页列表仍可用，但没有实时实际节点与映射状态）；v2.5.0 之前没有 `net`/`sampleUrl` 字段，扩展仍按旧格式上报。
 

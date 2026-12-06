@@ -9,6 +9,56 @@
     runtime.lastSweepAt = now
     const settings = readConfig()
 
+    // 已有资源域的真实证据回填：报告到达时可能没抢到纳管名额，或条目由长尾纳管后
+    // 还没等到下一次报告；把 experience 里仍然新鲜的真实 2xx 补写成 extension_real 证据。
+    if (settings.experienceRealEvidence) {
+      let seeded = 0
+      const seedLimit = Math.max(1, Math.min(8, settings.resourceOnboardPerReport || 8))
+      for (const [host, exp] of Object.entries(state.experience || {})) {
+        if (seeded >= seedLimit) break
+        if (!exp || typeof exp !== 'object' || !exp.resource) continue
+        const entry = state.domains[host]
+        if (!entry?.scope?.outbound || entry.scopeInvalid) continue
+        if (!['stale', 'pending', 'unavailable', 'failed'].includes(entry.status)) continue
+        // 条目可能先由连接创建（origin 未定），随后体验上报才把它标成资源域；
+        // 不补标记的话 compute 会一直用根路径探测，CDN 对根路径一律 403/470，永远判不出可用节点。
+        if (entry.origin !== 'main') entry.origin = 'resource'
+        if (settings.realPathProbe) {
+          const probe = sanitizeProbeUrl(exp.sampleUrl, host, exp.sampleType, exp.sampleStatus)
+          if (probe) {
+            const changed = probe !== entry.probeUrl
+            entry.probeUrl = probe
+            entry.probeUrlAt = now
+            entry.probeUrlStatus = Number(exp.sampleStatus) || 0
+            if (changed) {
+              entry.probeUrlFailStreak = 0
+              entry.probeUrlInvalidAt = 0
+              entry.nextProbeAt = 0
+              entry.retryAt = 0
+            }
+          }
+        }
+        // 资源域没有真实资源 URL 时 computeJob 只会空跑，不能每轮重置退避、占用探测配额
+        if (entry.origin === 'resource' && !entry.probeUrl) continue
+        const chain = String(exp.actualChain || '')
+        if (!chain) continue
+        const applied = seedExperienceEvidence(host, entry, chain, exp, settings, now)
+        if (!applied) continue
+        seeded++
+        // unavailable 由 applyExtensionEvidence 自己入队；其余状态在这里补一次重算
+        if (
+          entry.status !== 'unavailable' &&
+          !entry.refreshing &&
+          !runtime.inflight.has(host) &&
+          !runtime.queue.some((item) => item.domain === host)
+        ) {
+          entry.refreshing = true
+          enqueue({ domain: host, scope: entry.scope, force: true, reason: 'experience-evidence' })
+        }
+      }
+      if (seeded) log('debug', `周期检查：回填 ${seeded} 个资源域的真实证据`)
+    }
+
     let queued = 0
     const refreshList = []
     const proxies = getProxies()

@@ -388,7 +388,7 @@
       entry.reason =
         result.emptyReason === 'probe-path-invalid'
           ? '探测路径无效，保留旧映射并等待新的真实资源 URL'
-          : '真实路径返回 403/401，保留旧映射并等待新的真实资源 URL'
+          : '真实路径被站点/CDN 拒绝，保留旧映射并等待新的真实资源 URL'
       markResourceProbe(entry, settings, Math.min(settings.resourceProbeCooldownMs, 30 * 60 * 1000))
       scheduleSave()
       log('info', `保留 ${domain} 的旧映射：${entry.reason}`)

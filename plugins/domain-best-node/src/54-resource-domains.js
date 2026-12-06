@@ -138,6 +138,20 @@
       nextProbeAt: 0,
     }
     state.domains[host] = entry
+    // 报告到达时域名可能还没抢到纳管名额，真实 2xx 只留在 experience 里。
+    // 纳管时立刻回填 extension_real 证据，再入队计算；否则探测被 CDN 拦截（如 470）
+    // 会把已经在浏览器里正常工作的节点误判成「无可行节点」。
+    const evidenceChain = String(info?.hostExp?.actualChain || route.chain || '')
+    if (evidenceChain) {
+      seedExperienceEvidence(
+        host,
+        state.domains[host] || entry,
+        evidenceChain,
+        info?.hostExp,
+        settings,
+        now,
+      )
+    }
     enqueue({
       domain: host,
       scope: entry.scope,

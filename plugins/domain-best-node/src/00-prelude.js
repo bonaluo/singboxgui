@@ -45,7 +45,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.5.2'
+const DAO_PLUGIN_VERSION = 'v2.5.3'
 const DAO_STATS_VERSION = 2
 // 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
 const DAO_DIRECT_OUTBOUND = 'direct'
@@ -127,7 +127,7 @@ const DAO_EMPTY_REASON_TEXT = {
   'all-blocked': '所有候选都被该站点拒绝（403/451）',
   'root-probe-ambiguous': '根路径探测 403/401，无法判定节点是否可用',
   'root-path-not-found': '根路径探测 404，探测路径无效',
-  'real-path-ambiguous': '真实路径探测 403/401，无法判定节点是否可用',
+  'real-path-ambiguous': '真实路径被站点/CDN 拒绝（4xx），无法判定节点是否可用',
   'probe-path-invalid': '探测路径无效（400/404），未判定节点不可用',
   'site-error': '站点返回 5xx',
   'rate-limited': '站点限流（429）',

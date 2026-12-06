@@ -73,6 +73,8 @@ const EXPORTED = [
   'onboardResourceHost',
   'applyExtensionEvidence',
   'rememberRealTtfb',
+  'seedExperienceEvidence',
+  'resourceWebDelta',
   'evidenceRouteFor',
 ]
 
@@ -1877,11 +1879,12 @@ test('coreConfigHasInjection：直连优先开启时要求直连用户名、auth
 // v2.4.0 实际体验上报 / 浏览器菜单覆盖
 // ---------------------------------------------------------------------------
 
-const experienceHarness = () => {
-  const proxies = {
+const experienceHarness = (
+  proxies = {
     '🚀 节点选择': { type: 'selector', all: ['A'], now: 'A' },
     A: { type: 'vmess', __slot: 0 },
-  }
+  },
+) => {
   const harness = createHarness({ proxies })
   harness.setProxies(proxies)
   harness.Plugin.ExperienceEnabled = true
@@ -1893,8 +1896,9 @@ const experienceHarness = () => {
   runtime.prefix = 'dao'
   runtime.requireAuth = true
   runtime.authPass = 'test-pass'
-  runtime.slots = { A: 0 }
-  runtime.slotNodes = { 0: 'A' }
+  const leaves = Object.entries(proxies).filter(([, proxy]) => !Array.isArray(proxy?.all))
+  runtime.slots = Object.fromEntries(leaves.map(([tag], index) => [tag, index]))
+  runtime.slotNodes = Object.fromEntries(leaves.map(([tag], index) => [index, tag]))
   runtime.slotDomains = { 0: [] }
   runtime.directInjected = true
   runtime.directUserAvailable = true
@@ -2959,6 +2963,919 @@ test('classifyResult：real_path_probe 的 204 是可用的中等证据', () => 
     assert.equal(result.failureClass, 'ok')
     assert.equal(result.confidence, 'medium')
   } finally {
+    closeTimers()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// v2.5.3 视频 CDN 证据链：470 归类、多数 2xx 共识、纳管回填真实证据
+// ---------------------------------------------------------------------------
+
+test('classifyResult：real_path_probe 的 470/412/416 归为 ambiguous，而不是 unknown', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    for (const status of [412, 416, 418, 470]) {
+      const result = internals.classifyResult({ source: 'real_path_probe', status })
+      assert.equal(result.failureClass, 'ambiguous', `HTTP ${status}`)
+      assert.equal(result.confidence, 'low')
+      assert.equal(result.reason, 'real_path_rejected')
+    }
+    // 已知的具体分类不能被兜底覆盖
+    assert.equal(internals.classifyResult({ source: 'real_path_probe', status: 404 }).failureClass, 'probe_path_invalid')
+    assert.equal(internals.classifyResult({ source: 'real_path_probe', status: 403 }).failureClass, 'ambiguous')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('deriveResourceConsensus：视频分片混有 404/416/5xx 时按 2xx 多数形成共识', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const mixedPath = internals.deriveResourceConsensus(
+      { requests: 12, cached: 0, failedNetwork: 0, statuses: { 206: 10, 404: 1, 416: 1 } },
+      'consensus',
+    )
+    assert.equal(mixedPath.class, 'ok')
+    assert.equal(mixedPath.confidence, 'medium')
+    assert.equal(mixedPath.reason, 'real_resource_ok_consensus')
+
+    const mixedServer = internals.deriveResourceConsensus(
+      { requests: 5, cached: 0, failedNetwork: 0, statuses: { 200: 3, 503: 1, 403: 1 } },
+      'consensus',
+    )
+    assert.equal(mixedServer.class, 'ok')
+
+    const minorityOk = internals.deriveResourceConsensus(
+      { requests: 4, cached: 0, failedNetwork: 0, statuses: { 200: 2, 403: 2 } },
+      'consensus',
+    )
+    assert.equal(minorityOk, null)
+
+    const pinnedMixed = internals.deriveResourceConsensus(
+      { requests: 6, cached: 0, failedNetwork: 0, statuses: { 206: 5, 404: 1 } },
+      'pinned',
+    )
+    assert.equal(pinnedMixed.class, 'ok')
+    assert.equal(pinnedMixed.confidence, 'high')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('onboardResourceHost：长尾纳管时回填 experience 里的真实 2xx 证据', () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.disposed = true // 只验证纳管与证据入库，不让 pump 真的探测
+  state.domains = {}
+  state.resourceBudget = { hourStart: 0, onboarded: 0 }
+  const now = Date.now()
+  const hostExp = {
+    resource: true,
+    at: now - 60 * 1000,
+    firstAt: now - 60 * 1000,
+    routeAt: now - 60 * 1000,
+    actualChain: 'A',
+    actualSource: 'live',
+    lastRequestAt: now - 60 * 1000,
+    webRequests: 2,
+    webFailed: 0,
+    webCached: 0,
+    webStatuses: { 200: 2 },
+    sampleUrl: 'https://cdn.example.com/hls/master.m3u8',
+    sampleType: 'xmlhttprequest',
+    sampleStatus: 200,
+    sampleTtfbMs: 120,
+    ttfbP50Ms: 100,
+    ttfbMs: 180,
+  }
+  try {
+    const entry = internals.onboardResourceHost(
+      'cdn.example.com',
+      {
+        sampleUrl: hostExp.sampleUrl,
+        sampleType: hostExp.sampleType,
+        sampleStatus: hostExp.sampleStatus,
+        count: 2,
+        bytes: 0,
+        maxTtfb: hostExp.ttfbMs,
+        maxMs: 200,
+        firstAt: hostExp.at,
+        hostExp,
+      },
+      {
+        route: 'proxy',
+        chain: 'A',
+        chains: ['A', '🚀 节点选择'],
+        rule: 'rule_set=test => route(🚀 节点选择)',
+        source: 'recent',
+        network: 'tcp',
+      },
+      internals.readConfig(),
+      now,
+    )
+    assert.ok(entry, '资源域应被纳管')
+    assert.equal(entry.origin, 'resource')
+    assert.equal(entry.nodeAvailability.A.class, 'ok')
+    assert.equal(entry.nodeAvailability.A.source, 'extension_real')
+    assert.equal(entry.nodeAvailability.A.reason, 'real_resource_ok_consensus')
+    assert.ok(entry.realTtfb.A.p50Ms > 0)
+  } finally {
+    closeTimers()
+  }
+})
+
+test('computeJob：真实 200 证据 + 全候选被 CDN 470/超时拦截时仍选中实际节点', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A', 'B'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+    B: { type: 'vmess', __slot: 1 },
+  }
+  const { internals, closeTimers, setProxies } = createHarness({
+    proxies,
+    download: async ({ url, node }) => {
+      if (url.includes('gstatic.com')) return { status: 204 }
+      // 浏览器经 A 真实加载过该 CDN，但服务端探测被反爬拦截：A 超时、B 返回 470
+      if (node === 'A') return { status: 0, bytes: 0 }
+      return { status: 470, bytes: 0 }
+    },
+  })
+  setProxies(proxies)
+  const { runtime, state } = internals
+  runtime.loaded = true
+  runtime.injected = true
+  runtime.disposed = false
+  runtime.stopRequested = false
+  runtime.pumpRunning = true // 阻止 onboard 触发的自动 pump，测试里手动 await computeJob
+  runtime.prefix = 'dao'
+  runtime.requireAuth = true
+  runtime.authPass = 'test-pass'
+  runtime.testPort = 20124
+  runtime.slots = { A: 0, B: 1 }
+  runtime.slotNodes = { 0: 'A', 1: 'B' }
+  runtime.slotDomains = {}
+  runtime.fallbackDomains = {}
+  state.paused = false
+  state.domains = {}
+  state.nodeHealth = {}
+  state.nodeStats = {}
+  state.resourceBudget = { hourStart: 0, onboarded: 0 }
+  const now = Date.now()
+  const hostExp = {
+    resource: true,
+    at: now - 60 * 1000,
+    firstAt: now - 60 * 1000,
+    routeAt: now - 60 * 1000,
+    actualChain: 'A',
+    actualSource: 'live',
+    lastRequestAt: now - 60 * 1000,
+    webRequests: 2,
+    webFailed: 0,
+    webCached: 0,
+    webStatuses: { 200: 2 },
+    sampleUrl: 'https://ev-h.phncdn.com/hls/abc/master.m3u8',
+    sampleType: 'xmlhttprequest',
+    sampleStatus: 200,
+    ttfbP50Ms: 100,
+  }
+  try {
+    const entry = internals.onboardResourceHost(
+      'ev-h.phncdn.com',
+      {
+        sampleUrl: hostExp.sampleUrl,
+        sampleType: hostExp.sampleType,
+        sampleStatus: hostExp.sampleStatus,
+        count: 2,
+        bytes: 0,
+        maxTtfb: 1200,
+        maxMs: 1250,
+        firstAt: hostExp.at,
+        hostExp,
+      },
+      {
+        route: 'proxy',
+        chain: 'A',
+        chains: ['A', '🚀 节点选择'],
+        rule: 'rule_set=test => route(🚀 节点选择)',
+        source: 'recent',
+        network: 'tcp',
+      },
+      internals.readConfig(),
+      now,
+    )
+    assert.ok(entry)
+    assert.equal(entry.nodeAvailability.A.class, 'ok', '纳管时应回填真实 200 证据')
+    runtime.queue.length = 0
+    runtime.pumpRunning = false
+
+    await internals.computeJob({
+      domain: 'ev-h.phncdn.com',
+      scope: entry.scope,
+      force: true,
+    })
+
+    const computed = state.domains['ev-h.phncdn.com']
+    assert.equal(computed.status, 'active')
+    assert.equal(computed.chosen, 'A')
+    assert.equal(computed.nodeAvailability.A.class, 'ok')
+    assert.equal(computed.verification.class, 'ok')
+    // 探测结果仍被保留为 ambiguous/unknown，但不能覆盖真实成功证据
+    assert.notEqual(computed.nodeAvailability.B?.class, 'ok')
+  } finally {
+    runtime.queue.length = 0
+    runtime.pumpRunning = false
+    closeTimers()
+  }
+})
+
+test('sweep：从 experience 回填已有资源域的真实证据并重新入队', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  const now = Date.now()
+  runtime.loaded = true
+  runtime.lastSweepAt = 0
+  runtime.pumpRunning = true // 只验证入队，不实际探测
+  state.paused = false
+  state.domains = {
+    'cdn.example.com': {
+      domain: 'cdn.example.com',
+      origin: 'resource',
+      status: 'unavailable',
+      reason: '证据不足，未找到可用节点',
+      unavailableReason: 'insufficient-evidence',
+      chosen: null,
+      mode: 'proxy',
+      scope: scopeOf('🚀 节点选择'),
+      candidates: ['A'],
+      nodeAvailability: {},
+      retryAt: now + 60 * 60 * 1000,
+    },
+  }
+  state.experience = {
+    'cdn.example.com': {
+      resource: true,
+      at: now - 60 * 1000,
+      firstAt: now - 60 * 1000,
+      routeAt: now - 60 * 1000,
+      actualChain: 'A',
+      actualSource: 'live',
+      lastRequestAt: now - 60 * 1000,
+      webRequests: 3,
+      webFailed: 0,
+      webCached: 0,
+      webStatuses: { 200: 3 },
+      sampleUrl: 'https://cdn.example.com/hls/master.m3u8',
+      sampleType: 'xmlhttprequest',
+      sampleStatus: 200,
+      ttfbP50Ms: 100,
+    },
+  }
+  try {
+    await internals.sweep()
+    const entry = state.domains['cdn.example.com']
+    assert.equal(entry.nodeAvailability.A.class, 'ok')
+    assert.equal(entry.nodeAvailability.A.source, 'extension_real')
+    // 先由连接创建、后来才出现在体验里的资源域：周期扫描要补齐资源域标记与真实路径
+    assert.equal(entry.origin, 'resource')
+    assert.equal(entry.probeUrl, 'https://cdn.example.com/hls/master.m3u8')
+    assert.ok(entry.probeUrlAt > 0)
+    assert.ok(runtime.queue.some((item) => item.domain === 'cdn.example.com'))
+  } finally {
+    runtime.queue.length = 0
+    runtime.pumpRunning = false
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：同一导航的补报不重复累加代理慢计数', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  runtime.disposed = true // 只验证状态更新，不让 enqueue 真的探测
+  const now = Date.now()
+  state.domains['slow.example.com'] = {
+    domain: 'slow.example.com',
+    status: 'active',
+    chosen: 'A',
+    mode: 'proxy',
+    metric: 'Quality',
+    scope: scopeOf('🚀 节点选择'),
+    candidates: ['A'],
+    nodeAvailability: {},
+    expiresAt: now + 60 * 60 * 1000,
+  }
+  const nav = { ttfbMs: 1500, loadMs: 2000, startAt: now - 5000, status: 200 }
+  const payload = {
+    domain: 'slow.example.com',
+    url: 'https://slow.example.com/',
+    nav,
+    resources: { count: 0, bytes: 0, hosts: [] },
+    net: { mainFrame: { status: 200, failed: false, ttfbMs: 1500 }, hosts: [] },
+  }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) return { ok: true, json: async () => ({ connections: [] }) }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    await internals.handleExperienceReport(payload)
+    assert.equal(state.experience['slow.example.com'].proxySlowCount, 1)
+    const expires = state.domains['slow.example.com'].expiresAt
+    await internals.handleExperienceReport(payload)
+    assert.equal(state.experience['slow.example.com'].proxySlowCount, 1, '同一导航补报不能重复累加')
+    assert.equal(state.domains['slow.example.com'].expiresAt, expires)
+
+    await internals.handleExperienceReport({
+      ...payload,
+      nav: { ...nav, startAt: nav.startAt + 1000 },
+    })
+    assert.equal(state.experience['slow.example.com'].proxySlowCount, 0, '新导航第二次慢才触发重算并清零')
+    assert.equal(state.domains['slow.example.com'].expiresAt, 0)
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('sweep：每报告配额溢出后仅留在 experience 的资源域仍能长尾纳管并回填证据', async () => {
+  const { internals, closeTimers, Plugin } = experienceHarness()
+  const { runtime, state } = internals
+  Plugin.ResourceOnboardPerReport = '1'
+  runtime.coreRunning = true
+  runtime.injected = true
+  runtime.loaded = true
+  runtime.lastSweepAt = 0
+  runtime.pumpRunning = true // 阻止自动探测
+  state.paused = false
+  state.domains = {}
+  state.experience = {}
+  state.resourceBudget = { hourStart: 0, onboarded: 0 }
+  const now = Date.now()
+  runtime.recentRoutes.set('cdn-b.example.com', {
+    route: 'proxy',
+    chain: 'A',
+    chains: ['A', '🚀 节点选择'],
+    rule: 'rule_set=test => route(🚀 节点选择)',
+    network: 'tcp',
+    at: now,
+  })
+  const connection = (host) => ({
+    metadata: { host, destinationPort: 443, network: 'tcp' },
+    chains: ['A', '🚀 节点选择'],
+    rule: 'rule_set=test => route(🚀 节点选择)',
+    start: new Date().toISOString(),
+  })
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [connection('cdn-a.example.com'), connection('cdn-b.example.com')],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  const resourceHost = (host, maxMs) => ({
+    host,
+    count: 2,
+    bytes: 0,
+    maxTtfbMs: 100,
+    maxMs,
+    sampleUrl: `https://${host}/hls/master.m3u8`,
+    sampleType: 'xmlhttprequest',
+    sampleStatus: 200,
+    sampleTtfbMs: 100,
+    sampleDurationMs: maxMs,
+    sampleBytes: 0,
+    sampleDeliveryType: 'network',
+  })
+  const netHost = (host) => ({
+    host,
+    requests: 2,
+    completed: 2,
+    failed: 0,
+    cached: 0,
+    failedNetwork: 0,
+    statuses: { 200: 2 },
+    ttfbP50Ms: 90,
+    sampleUrl: `https://${host}/hls/master.m3u8`,
+    sampleType: 'xmlhttprequest',
+    sampleStatus: 200,
+  })
+  try {
+    await internals.handleExperienceReport({
+      domain: 'cn.pornhub.com',
+      url: 'https://cn.pornhub.com/view_video.php',
+      nav: { ttfbMs: 100, startAt: Date.now() - 1000, status: 200 },
+      resources: {
+        count: 4,
+        bytes: 0,
+        maxMs: 900,
+        hosts: [resourceHost('cdn-a.example.com', 900), resourceHost('cdn-b.example.com', 800)],
+      },
+      net: {
+        v: 1,
+        mainFrame: { status: 200, failed: false, ttfbMs: 90 },
+        hosts: [netHost('cdn-a.example.com'), netHost('cdn-b.example.com')],
+      },
+    })
+    assert.ok(state.domains['cdn-a.example.com'], '第一个资源域应在本报告纳管')
+    assert.equal(state.domains['cdn-b.example.com'], undefined, '超出每报告配额时不纳管')
+    assert.equal(
+      state.experience['cdn-b.example.com'].webStatuses['200'],
+      2,
+      '超限资源域的真实状态仍要留在 experience',
+    )
+
+    await internals.sweep()
+    const entry = state.domains['cdn-b.example.com']
+    assert.ok(entry, '周期扫描应长尾纳管 cdn-b')
+    assert.equal(entry.origin, 'resource')
+    assert.equal(entry.probeUrl, 'https://cdn-b.example.com/hls/master.m3u8')
+    assert.equal(entry.nodeAvailability.A.class, 'ok', '长尾纳管必须把 experience 的真实 200 回填成证据')
+    assert.equal(entry.nodeAvailability.A.source, 'extension_real')
+  } finally {
+    globalThis.fetch = realFetch
+    runtime.queue.length = 0
+    runtime.pumpRunning = false
+    closeTimers()
+  }
+})
+
+test('mergeEvidence：更晚的真实 2xx 可以覆盖旧的 blocked', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const now = Date.now()
+    const blocked = internals.makeEvidence(
+      'blocked',
+      'high',
+      'extension_real',
+      403,
+      'real',
+      now - 10 * 60 * 1000,
+    )
+    const ok = internals.makeEvidence('ok', 'medium', 'extension_real', 200, 'real', now)
+    assert.equal(internals.mergeEvidence(blocked, ok).class, 'ok')
+    const olderOk = internals.makeEvidence(
+      'ok',
+      'medium',
+      'extension_real',
+      200,
+      'real',
+      now - 20 * 60 * 1000,
+    )
+    assert.equal(internals.mergeEvidence(blocked, olderOk).class, 'blocked')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('resourceWebDelta：只把上次报告后的新增状态归因到当前链路', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const prev = { requests: 1, cached: 0, failedNetwork: 0, statuses: { 200: 1 } }
+    const unchanged = internals.resourceWebDelta(prev, {
+      requests: 1,
+      cached: 0,
+      failedNetwork: 0,
+      statuses: { 200: 1 },
+    })
+    assert.equal(unchanged.requests, 0)
+    assert.equal(Object.keys(unchanged.statuses).length, 0)
+
+    const newOk = internals.resourceWebDelta(prev, {
+      requests: 2,
+      cached: 0,
+      failedNetwork: 0,
+      statuses: { 200: 1, 206: 1 },
+    })
+    assert.equal(newOk.requests, 1)
+    assert.equal(newOk.statuses['206'], 1)
+    assert.equal(newOk.statuses['200'], undefined)
+
+    const newFailure = internals.resourceWebDelta(prev, {
+      requests: 2,
+      cached: 0,
+      failedNetwork: 1,
+      statuses: { 200: 1 },
+    })
+    assert.equal(newFailure.failedNetwork, 1)
+    assert.equal(Object.keys(newFailure.statuses).length, 0)
+
+    const reset = internals.resourceWebDelta(prev, {
+      requests: 0,
+      cached: 0,
+      failedNetwork: 0,
+      statuses: {},
+    })
+    assert.equal(reset.reset, true)
+  } finally {
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：换链路但无新增请求时，不把旧 2xx 归因给新链路', async () => {
+  const proxies = {
+    '🚀 节点选择': { type: 'selector', all: ['A', 'B'], now: 'A' },
+    A: { type: 'vmess', __slot: 0 },
+    B: { type: 'vmess', __slot: 1 },
+  }
+  const { internals, closeTimers, Plugin } = experienceHarness(proxies)
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  runtime.disposed = true
+  Plugin.ResourceOnboardPerReport = '0'
+  const base = Date.now()
+  let chain = 'A'
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              metadata: { host: 'ev-h.phncdn.com', destinationPort: 443, network: 'tcp' },
+              chains: [chain, '🚀 节点选择'],
+              rule: 'rule_set=test => route(🚀 节点选择)',
+              start: new Date().toISOString(),
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  const payload = () => ({
+    domain: 'cn.pornhub.com',
+    url: 'https://cn.pornhub.com/view_video.php',
+    nav: { ttfbMs: 100, startAt: base - 1000, status: 200 },
+    resources: {
+      count: 1,
+      bytes: 0,
+      maxMs: 500,
+      hosts: [
+        {
+          host: 'ev-h.phncdn.com',
+          count: 1,
+          bytes: 0,
+          maxTtfbMs: 100,
+          maxMs: 500,
+          sampleUrl: 'https://ev-h.phncdn.com/hls/abc/master.m3u8',
+          sampleType: 'xmlhttprequest',
+          sampleStatus: 200,
+          sampleTtfbMs: 90,
+          sampleDurationMs: 500,
+          sampleBytes: 0,
+          sampleDeliveryType: 'network',
+          sampleAt: base - 500,
+        },
+      ],
+    },
+    net: {
+      v: 1,
+      mainFrame: { status: 200, failed: false, ttfbMs: 90 },
+      hosts: [
+        {
+          host: 'ev-h.phncdn.com',
+          requests: 1,
+          completed: 1,
+          failed: 0,
+          cached: 0,
+          failedNetwork: 0,
+          statuses: { 200: 1 },
+          ttfbP50Ms: 90,
+          firstAt: base - 600,
+          lastAt: base - 400,
+          sampleUrl: 'https://ev-h.phncdn.com/hls/abc/master.m3u8',
+          sampleType: 'xmlhttprequest',
+          sampleStatus: 200,
+        },
+      ],
+    },
+  })
+  try {
+    await internals.handleExperienceReport(payload())
+    const hostExp = state.experience['ev-h.phncdn.com']
+    assert.ok(hostExp.pendingEvidence, '没有条目时应先按当前链路存下证据')
+    assert.equal(hostExp.pendingEvidence.chain, 'A')
+
+    chain = 'B'
+    await internals.handleExperienceReport(payload())
+    assert.equal(
+      state.experience['ev-h.phncdn.com'].pendingEvidence.chain,
+      'A',
+      '没有新增请求时不能把旧 2xx 改归因给 B',
+    )
+
+    const entry = {
+      domain: 'ev-h.phncdn.com',
+      origin: 'resource',
+      status: 'stale',
+      chosen: null,
+      scope: scopeOf('🚀 节点选择'),
+      candidates: ['A', 'B'],
+      nodeAvailability: {},
+      realTtfb: {},
+    }
+    state.domains['ev-h.phncdn.com'] = entry
+    const applied = internals.seedExperienceEvidence(
+      'ev-h.phncdn.com',
+      entry,
+      'B',
+      state.experience['ev-h.phncdn.com'],
+      internals.readConfig(),
+      Date.now(),
+    )
+    assert.equal(applied, true)
+    assert.equal(entry.nodeAvailability.A.class, 'ok')
+    assert.equal(entry.nodeAvailability.B, undefined)
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：1 条真实 200 + 缓存命中仍形成 single 证据', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  runtime.disposed = true
+  const now = Date.now()
+  state.domains['cdn.example.com'] = {
+    domain: 'cdn.example.com',
+    origin: 'resource',
+    status: 'stale',
+    chosen: null,
+    mode: 'proxy',
+    scope: scopeOf('🚀 节点选择'),
+    candidates: ['A'],
+    nodeAvailability: {},
+    realTtfb: {},
+  }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              metadata: { host: 'cdn.example.com', destinationPort: 443, network: 'tcp' },
+              chains: ['A', '🚀 节点选择'],
+              rule: 'rule_set=test => route(🚀 节点选择)',
+              start: new Date().toISOString(),
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    await internals.handleExperienceReport({
+      domain: 'cn.pornhub.com',
+      url: 'https://cn.pornhub.com/view_video.php',
+      nav: { ttfbMs: 100, startAt: now - 1000, status: 200 },
+      resources: {
+        count: 1,
+        bytes: 0,
+        maxMs: 500,
+        hosts: [
+          {
+            host: 'cdn.example.com',
+            count: 1,
+            bytes: 0,
+            maxTtfbMs: 100,
+            maxMs: 500,
+            sampleUrl: 'https://cdn.example.com/hls/master.m3u8',
+            sampleType: 'xmlhttprequest',
+            sampleStatus: 200,
+            sampleTtfbMs: 90,
+            sampleDurationMs: 500,
+            sampleBytes: 0,
+            sampleDeliveryType: 'network',
+          },
+        ],
+      },
+      net: {
+        v: 1,
+        mainFrame: { status: 200, failed: false, ttfbMs: 90 },
+        hosts: [
+          {
+            host: 'cdn.example.com',
+            requests: 2,
+            completed: 2,
+            failed: 0,
+            cached: 1,
+            failedNetwork: 0,
+            statuses: { 200: 1 },
+            ttfbP50Ms: 90,
+            firstAt: now - 600,
+            lastAt: now - 400,
+            sampleUrl: 'https://cdn.example.com/hls/master.m3u8',
+            sampleType: 'xmlhttprequest',
+            sampleStatus: 200,
+          },
+        ],
+      },
+    })
+    const ev = state.domains['cdn.example.com'].nodeAvailability.A
+    assert.equal(ev.class, 'ok')
+    assert.equal(ev.reason, 'real_resource_ok_single')
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('sweep：scopeInvalid 或缺少真实资源 URL 的条目不被回填和反复入队', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.loaded = true
+  runtime.lastSweepAt = 0
+  runtime.pumpRunning = true
+  state.paused = false
+  const now = Date.now()
+  state.domains = {
+    'scope.test': {
+      domain: 'scope.test',
+      origin: 'resource',
+      status: 'unavailable',
+      scopeInvalid: true,
+      scope: scopeOf('🚀 节点选择'),
+      candidates: ['A'],
+      nodeAvailability: {},
+      retryAt: now + 60 * 60 * 1000,
+    },
+    'nourl.test': {
+      domain: 'nourl.test',
+      origin: 'resource',
+      status: 'stale',
+      scope: scopeOf('🚀 节点选择'),
+      candidates: ['A'],
+      nodeAvailability: {},
+    },
+  }
+  state.experience = {
+    'scope.test': {
+      resource: true,
+      at: now - 60 * 1000,
+      firstAt: now - 60 * 1000,
+      routeAt: now - 60 * 1000,
+      actualChain: 'A',
+      actualSource: 'live',
+      lastRequestAt: now - 60 * 1000,
+      webRequests: 2,
+      webFailed: 0,
+      webStatuses: { 200: 2 },
+      sampleUrl: 'https://scope.test/hls/master.m3u8',
+      sampleType: 'xmlhttprequest',
+      sampleStatus: 200,
+    },
+    'nourl.test': {
+      resource: true,
+      at: now - 60 * 1000,
+      firstAt: now - 60 * 1000,
+      routeAt: now - 60 * 1000,
+      actualChain: 'A',
+      actualSource: 'live',
+      lastRequestAt: now - 60 * 1000,
+      webRequests: 2,
+      webFailed: 0,
+      webStatuses: { 200: 2 },
+      sampleUrl: '',
+      sampleType: '',
+      sampleStatus: 0,
+    },
+  }
+  runtime.recentRoutes.set('nourl.test', {
+    route: 'proxy',
+    chain: 'A',
+    chains: ['A', '🚀 节点选择'],
+    rule: 'rule_set=test => route(🚀 节点选择)',
+    network: 'tcp',
+    at: now,
+  })
+  try {
+    await internals.sweep()
+    assert.equal(state.domains['scope.test'].nodeAvailability.A, undefined, 'scopeInvalid 不应回填')
+    assert.equal(state.domains['nourl.test'].nodeAvailability.A, undefined, '缺少 URL 不应回填')
+    assert.ok(!runtime.queue.some((item) => item.domain === 'scope.test'))
+    assert.ok(!runtime.queue.some((item) => item.domain === 'nourl.test'))
+  } finally {
+    runtime.queue.length = 0
+    runtime.pumpRunning = false
+    closeTimers()
+  }
+})
+
+test('seedExperienceEvidence：deliveryType=cache 的内容样本不写证据', () => {
+  const { internals, closeTimers } = experienceHarness()
+  const now = Date.now()
+  const entry = {
+    domain: 'cdn.example.com',
+    origin: 'resource',
+    status: 'stale',
+    chosen: null,
+    scope: scopeOf('🚀 节点选择'),
+    candidates: ['A'],
+    nodeAvailability: {},
+    realTtfb: {},
+  }
+  try {
+    const applied = internals.seedExperienceEvidence(
+      'cdn.example.com',
+      entry,
+      'A',
+      {
+        resource: true,
+        at: now,
+        firstAt: now - 60 * 1000,
+        routeAt: now - 60 * 1000,
+        actualChain: 'A',
+        actualSource: 'live',
+        lastRequestAt: now - 60 * 1000,
+        sampleStatus: 200,
+        sampleDeliveryType: 'cache',
+        sampleDurationMs: 5,
+      },
+      internals.readConfig(),
+      now,
+    )
+    assert.equal(applied, false)
+    assert.equal(entry.nodeAvailability.A, undefined)
+  } finally {
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：没有 webRequest 状态时用内容侧 2xx 样本形成单条证据', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  runtime.disposed = true // 只验证入库，不让 pump 真的探测
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              metadata: { host: 'ev-h.phncdn.com', destinationPort: 443, network: 'tcp' },
+              chains: ['A', '🚀 节点选择'],
+              rule: 'rule_set=test => route(🚀 节点选择)',
+              start: new Date().toISOString(),
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'cn.pornhub.com',
+      url: 'https://cn.pornhub.com/view_video.php',
+      nav: { ttfbMs: 100, startAt: Date.now() - 1000, status: 200 },
+      resources: {
+        count: 1,
+        bytes: 0,
+        maxMs: 1250,
+        hosts: [
+          {
+            host: 'ev-h.phncdn.com',
+            count: 1,
+            bytes: 0,
+            maxTtfbMs: 1250,
+            maxMs: 1255,
+            sampleUrl: 'https://ev-h.phncdn.com/hls/abc/master.m3u8',
+            sampleType: 'xmlhttprequest',
+            sampleStatus: 200,
+            sampleTtfbMs: 508,
+            sampleDurationMs: 1255,
+            // 跨域 Resource Timing 的 transferSize 通常是 0
+            sampleBytes: 0,
+          },
+        ],
+      },
+    })
+    assert.equal(result.ok, true)
+    const entry = state.domains['ev-h.phncdn.com']
+    assert.ok(entry, '资源域应被纳管')
+    assert.equal(entry.origin, 'resource')
+    assert.equal(entry.nodeAvailability.A.class, 'ok')
+    assert.equal(entry.nodeAvailability.A.source, 'extension_real')
+    assert.equal(entry.nodeAvailability.A.confidence, 'medium')
+    assert.ok(entry.realTtfb.A.p50Ms > 0)
+  } finally {
+    globalThis.fetch = realFetch
     closeTimers()
   }
 })

@@ -12,7 +12,9 @@
   const MAX_SAMPLES = 32
   const SETTINGS_KEY = 'experienceSettings'
   const SESSION_KEY = 'daoWebRequest'
-  const CLEAR_DELAY_MS = 60 * 1000
+  // 页面加载后视频分片还会持续请求：聚合保留 10 分钟，并在每次上报时续期；
+  // 旧版 60 秒就清掉，晚到的 XHR 永远到不了插件。
+  const CLEAR_DELAY_MS = 10 * 60 * 1000
   const SAVE_DELAY_MS = 500
   const TRACKED_TYPES = new Set([
     'main_frame',
@@ -123,6 +125,19 @@
     }
     tab.lastAt = now()
     return tab
+  }
+
+  /** 续期标签页聚合的清理定时器；每次 collect 都会重置，保证持续上报期间数据不被清掉 */
+  const armClearTimer = (tabId) => {
+    const existing = clearTimers.get(tabId)
+    if (existing) clearTimeout(existing)
+    clearTimers.set(
+      tabId,
+      setTimeout(() => {
+        tabs.delete(tabId)
+        clearTimers.delete(tabId)
+      }, CLEAR_DELAY_MS),
+    )
   }
 
   const ensureMain = (tab) => {
@@ -272,7 +287,13 @@
     const tab = ensureTab(details.tabId)
     const prev = tab.requests.get(details.requestId)
     if (details.type === 'main_frame' && !prev) {
-      // 新的主文档请求（不是重定向的同一 requestId）：清掉上一页聚合与在途请求
+      // 新的主文档请求（不是重定向的同一 requestId）：清掉上一页聚合与在途请求，
+      // 同时取消上一页遗留的清理定时器，避免它误删新页面的聚合。
+      const timer = clearTimers.get(details.tabId)
+      if (timer) {
+        clearTimeout(timer)
+        clearTimers.delete(details.tabId)
+      }
       tab.hosts = new Map()
       tab.requests = new Map()
       tab.main = null
@@ -414,6 +435,7 @@
     errors: { ...host.errors },
     ttfbP50Ms: percentile(host.ttfbSamples, 0.5),
     ttfbP75Ms: percentile(host.ttfbSamples, 0.75),
+    durationP50Ms: percentile(host.durationSamples, 0.5),
     firstAt: host.firstAt,
     lastAt: host.lastAt,
     sampleUrl: host.sampleUrl,
@@ -472,6 +494,8 @@
             if (host?.host) tab.hosts.set(host.host, host)
           }
           tabs.set(tabId, tab)
+          // Service Worker 休眠会丢掉旧定时器，恢复聚合后重新安排清理
+          armClearTimer(tabId)
         }
         pruneTabs()
       })
@@ -490,7 +514,19 @@
     const tab = tabId === undefined || tabId === null ? null : tabs.get(tabId)
     if (!payload || typeof payload !== 'object') return payload
     payload.schema = 2
-    payload.reportId = reportId(tabId, tab, payload)
+    const payloadNavStart = Number(payload?.nav?.startAt) || 0
+    const tabNavStart = Number(tab?.navStartAt) || 0
+    // 旧页面在导航后仍然可能发来 pagehide/轮询补报：它的 nav.startAt 与新页面的
+    // webRequest 聚合对不上，绝不能把新页面主文档/资源的状态写到旧页面的域名上。
+    const staleContentReport =
+      !!tab &&
+      payloadNavStart > 0 &&
+      tabNavStart > 0 &&
+      Math.abs(payloadNavStart - tabNavStart) > 5000
+    payload.reportId = staleContentReport
+      ? `${tabId}:${payloadNavStart}`
+      : reportId(tabId, tab, payload)
+    if (staleContentReport) return payload
     if (!settings.ready || !settings.webRequestEnabled) return payload
     if (!tab) return payload
     tab.reportedAt = now()
@@ -513,15 +549,7 @@
       }
       payload.nav.fromCache = !!tab.main.fromCache
     }
-    const timer = clearTimers.get(tabId)
-    if (timer) clearTimeout(timer)
-    clearTimers.set(
-      tabId,
-      setTimeout(() => {
-        tabs.delete(tabId)
-        clearTimers.delete(tabId)
-      }, CLEAR_DELAY_MS),
-    )
+    armClearTimer(tabId)
     scheduleSave()
     return payload
   }
