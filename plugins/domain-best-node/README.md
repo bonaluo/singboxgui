@@ -2,6 +2,8 @@
 
 GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站点真实可用且最快**」的出站，并缓存结果。
 
+> v2.5.0 新增**真实体验闭环**：Chrome 扩展通过 `webRequest` 上报真实请求状态、失败与 TTFB；插件用扩展提供的真实资源 URL 复测候选，把真实页面/资源的 2xx/403 写成 `extension_real` 证据，并让真实 TTFB 作为独立评分项参与排序。资源域会先记录体验，再按每页/每小时预算逐步纳管。根路径 400/404 的 CDN 资源域不再直接显示「无可行节点」，而是改用真实资源路径判断。
+>
 > v2.4.4 新增**页面域名总览**：Chrome 扩展弹窗列出当前页面所有实际加载过的域名，并显示每个域名的「插件分配节点」与「实际连接节点」；插件新增 `GET /page?domains=...` 批量接口，记录每个域名最近一次真实链路（含 UDP/未纳管连接），用于对照 GUI 首页连接列表解释节点差异。
 >
 > v2.4.0 新增**实际体验反馈**：提供独立的 Chrome 扩展（早期版本使用 ScriptCat 用户脚本），把页面真实 TTFB、加载耗时和按域聚合的资源耗时上报给插件本地 HTTP 服务；直连实际体验慢会自动暂停直连并转代理，扩展弹窗也可以把当前域名强制直连/代理/恢复自动。
@@ -17,7 +19,7 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 > v2.2.0 新增**首次连接加速**：可用性证据过期后，在 `ProvisionalTTL` 宽限期内继续沿用上次选中的节点（临时映射），后台重算完成后再切换或撤销；尚未算出结果的域名先走原规则目标闭包里的 **urltest 子组**（如「🎈 自动选择」）。v2.1.1 起采用 **available-first（可用性优先）**：先对全部候选做站点状态探测，只有新鲜 `2xx` 证据的节点才进入可行集；延迟/吞吐只在可行集内排序。没有可行节点时不固定、不按延迟猜测，回退原路由。
 
 - 插件 id：`plugin-domain-best-node`
-- 版本：`v2.4.4`
+- 版本：`v2.5.0`
 - 类型：`File`
 - 入口文件：[plugin-domain-best-node.js](plugin-domain-best-node.js)
 - 适用：GUI.for.SingBox（内置 sing-box 1.14.x 验证；仅支持 sing-box 1.14+）
@@ -48,6 +50,10 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 | 国内可直连域名自动直连 | 代理节点探测前先做一次直连探测；收到任意 HTTP 响应（含 401/403）即写直连映射，直接跳过几十个代理节点探测 |
 | 直连缓存更长 | `DirectCacheTTL` 默认 1440 分钟（24 小时），到期后台重探测，期间继续沿用直连映射 |
 | 以真实加载体验纠偏 | Chrome 扩展上报页面 TTFB/加载耗时（含按域资源耗时）；直连体验慢自动暂停直连并转代理，扩展悬浮条/完整面板可强制直连/代理/自动 |
+| 用真实体验做可用性证据 | 扩展 `webRequest` 上报真实状态/失败；主文档或资源域达到共识阈值时写入 `extension_real` 证据，单条资源 4xx 不写入 |
+| 真实资源路径复测 | 扩展给每个 host 一个真实资源 URL；资源域用它复测候选，主文档根路径全部 400/404 时第二轮兜底，解决 CDN 根路径假阴性 |
+| 真实 TTFB 独立评分 | 真实 TTFB 作为独立评分项（`ExperienceWeight`，默认 25%），单样本减半，缓存/Service Worker/304 排除；只影响排序，不改变可用性判定 |
+| 资源域逐步纳管 | 本页所有 host 先进入体验记录；资源域 entry 按每页/每小时预算创建，单次探测最多 12 个候选、每分钟最多 2 个资源任务 |
 | 查看本页所有域名的节点 | 扩展采集页面实际加载的域名（主文档 + 资源），通过 `/page` 批量查询插件分配节点、映射状态、实际连接节点与体验；实际节点来自 Clash API 连接事件，含 UDP/未纳管连接 |
 | 覆盖资源/API 子域 | 上报会按 host 聚合资源耗时；主页面快但静态资源或 API 慢时，对应直连域名也会被暂停 |
 | 按实际连接归因 | 读取 Clash API 最新连接的 `chains[0]`，旧代理连接的慢体验不会误撤销直连映射 |
@@ -57,7 +63,7 @@ GUI.for.SingBox 插件：按**完整域名**为每个站点挑选「**对该站�
 | 未命中规则、走默认兜底时挑最优 | `route.final` 同样按递归闭包挑最优 |
 | 前提：只对走境外节点的域名生效 | 实际链路为 direct/block/dns 时跳过 |
 | 三种指标，全局切换 | `Latency` / `Quality` / `Balanced`（默认综合评分）；**只在可行集内排序**，切换后按已有可用性证据重选或重测 |
-| 用当前请求域名测试 | 可用性探测与质量测速都以 `https://<完整域名>[:端口]/` 为目标 |
+| 用当前请求域名测试 | 默认以 `https://<完整域名>[:端口]/` 为目标；资源域使用扩展上报的真实资源路径，主文档根路径全部 400/404 时第二轮改用真实路径 |
 | 可用性优先 | 全部候选先做 Range 约 2KB / 2 秒的状态探测；`2xx` 才是 `ok`，根路径 403/451 默认 `ambiguous`，不当中毒节点 |
 | 信息节点默认排除 | `InfoNodePattern` 默认命中「剩余流量 / 套餐到期 / 到期时间 / 距离下次重置」，在候选层直接排除 |
 | 无可行节点不猜 | 可行集为空时不写入映射、撤销无新鲜 `ok` 证据的旧映射，回退原链路；可行集内没有吞吐样本时才在已 `ok` 节点内按延迟回退 |
@@ -311,6 +317,18 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 | `ExperiencePort` | `20125` | 体验上报服务起始端口；被占用时向后尝试 10 个端口。Chrome 扩展按同一范围自动发现 |
 | `ExperienceSlowMs` | `800` | 实际体验慢阈值（毫秒）：TTFB 超过该值或加载耗时超过 3 倍，暂停直连并转代理 |
 | `ExperienceBlockMinutes` | `360` | 实际体验慢后暂停直连的时长（分钟），默认 6 小时；浏览器菜单强制直连不受限制 |
+| `ExperienceRealEvidence` | `true` | 把扩展 webRequest 采集的真实 2xx/403/网络失败写成 `extension_real` 证据；只接受域名级共识 |
+| `ExperienceWeight` | `25` | 真实 TTFB 独立评分权重（%），范围 0–60；0 = 关闭真实 TTFB 排序项 |
+| `RealPathProbe` | `true` | 使用扩展上报的真实资源 URL 复测；资源域没有真实路径时跳过探测并保留旧映射 |
+| `ResourceDomains` | `true` | 纳管本页资源域；所有 host 先记录体验，entry 创建受下面预算限制 |
+| `ResourceDomainMax` | `300` | 资源域 entry 软上限；超出后优先淘汰最久未使用的资源域 |
+| `ResourceOnboardPerReport` | `6` | 单次页面报告最多新建几个资源域 entry |
+| `ResourceOnboardPerHour` | `40` | 跨页面累计每小时最多新建资源域 entry 数 |
+| `ResourceProbePerMinute` | `2` | 资源域计算任务每分钟启动上限；主文档不受限 |
+| `ResourceProbeCandidates` | `12` | 资源域每轮最多探测的候选数；优先保留健康、历史可行与当前节点 |
+| `ResourceProbeCooldownMinutes` | `360` | 资源域 active 后主动重探的冷却时间；慢/失败/证据过期仍会触发 |
+| `ResourceQualityProbe` | `false` | 资源域是否做下载质量测速；默认只做可用性 + TTFB |
+| `ProbeUrlMaxAgeDays` | `7` | 真实资源 URL 有效期（天）；过期后等下次页面加载重新采样 |
 | `LatencyConcurrency` | `8` | 延迟测试与可用性探测的并发数（可用性探测上限 8） |
 | `LatencyTimeout` | `3000` | 单节点延迟测试超时（毫秒），失败会重试一次 |
 | `QualitySampleMs` | `3000` | 单节点下载采样时长（毫秒） |
@@ -407,7 +425,7 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 
 ---
 
-## 实际体验上报（Chrome 扩展，v2.4.2）
+## 实际体验上报（Chrome 扩展，v2.5.0）
 
 直连探测只能证明「能连上」，不能证明「用起来快」。为了让判定更贴近实际体验，插件提供一个本机 HTTP 服务，由独立的 Chrome 扩展上报真实页面耗时。
 
@@ -420,10 +438,12 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 3. 固定扩展图标到工具栏。详细说明见 [browser-extension/README.md](../../browser-extension/README.md)。
 4. 插件配置里保持「实际体验上报」开启（默认开启），端口默认 `20125`。
 
-扩展的 content script 会在页面 `load` 后约 2.5 秒上报一次：
+扩展的 content script 会在页面 `load` 后约 2.5 秒上报一次，background 在转发前用 webRequest 补充真实状态：
 
-- 当前页面的 Navigation Timing：TTFB、DOMContentLoaded、load、transferSize。
+- 当前页面的 Navigation Timing：TTFB、DOMContentLoaded、load、transferSize、HTTP 状态、开始时间。
 - 按 host 聚合的 Resource Timing：请求数、字节数、最大 TTFB、最大耗时（最多 30 个 host）。
+- 每个 host 的真实资源样本：`sampleUrl`（origin + pathname，剥离 query/hash）、`sampleType`、`sampleStatus`。
+- webRequest（默认开启）：每个 host 的真实请求数、状态码分布、网络失败、缓存命中、p50/p75 TTFB；主文档失败时由 background 单独上报。
 
 ### 2. 扩展菜单、吸附悬浮条与完整面板
 
@@ -440,6 +460,9 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 
 ### 3. 插件如何用这些数据
 
+- **真实 2xx/403 → 可用性证据**：主文档 2xx 写 `ok/high`、403/451 写 `blocked/high`；资源域要求 pinned 上下文下 ≥2 条 2xx、无 4xx/5xx/网络失败，或单条 2xx 写 `ok/medium`。单条资源 4xx、400/404/405/410/501、缓存/304/Service Worker 响应不写域名级证据。
+- **真实资源路径 → 复测候选**：资源域只用真实资源 URL 探测；主文档根路径全部 400/404 时用真实路径重测一轮。路径无效会显示「探测路径无效」，不会误报节点不可用。
+- **真实 TTFB → 独立评分**：只在被观测节点上有样本；按 `ExperienceWeight` 与探测评分混合，单样本减半，缓存/304/Service Worker 排除，真实慢会降权。
 - **直连慢 → 自动转代理**：直连条目的页面 TTFB ≥ `ExperienceSlowMs`（默认 800ms）或加载耗时 ≥ 3 倍阈值时，暂停直连（`ExperienceBlockMinutes`，默认 6 小时）并立即触发代理节点优化。
 - **子资源/API 慢 → 对应域名也转代理**：按 host 聚合的资源耗时命中阈值时，会暂停该 host 的直连映射（例如主页面快、`github.githubassets.com` 或 `api.github.com` 慢）。
 - **代理慢 → 重新挑节点**：代理条目连续 2 次上报超过阈值时，强制重新计算该域名。
@@ -453,7 +476,7 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 |---|---|---|
 | GET | `/state?domain=<domain>` | 返回当前映射、手动覆盖、实际体验、映射状态与最近实际链路 |
 | GET | `/page?domains=<d1>,<d2>,...` | 批量查询（最多 100 个域名）：每个域名的模式、状态、分配节点、映射状态、体验与真实链路；v2.4.4 新增 |
-| POST | `/report` | 上报 `{domain, nav:{ttfbMs,loadMs,dclMs,transferSize}, resources:{count,bytes,maxMs,hosts}}` |
+| POST | `/report` | 上报 `{schema, reportId, domain, url, nav:{ttfbMs,loadMs,dclMs,transferSize,startAt,status,failed,error}, resources:{count,bytes,maxMs,hosts:[{host,count,bytes,maxTtfbMs,maxMs,sampleUrl,sampleType,sampleStatus}]}, net:{v,collector,complete,mainFrame,hosts:[{host,requests,completed,failed,cached,failedNetwork,statuses,errors,ttfbP50Ms,ttfbP75Ms,sampleUrl,sampleType,sampleStatus}]}}`；旧字段保持兼容 |
 | POST | `/override` | `{domain, mode:"auto"\|"direct"\|"proxy"}`，来自浏览器菜单 |
 
 > 固定 token 只用于避免本机其它程序误调用，不构成强安全边界；服务只绑定 127.0.0.1。
@@ -538,7 +561,7 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 3. 默认只接管 TCP；QUIC/UDP 仍走原有规则。需要接管 UDP 时打开 `IncludeUDP`。
 4. 全局健康探测依赖 `gstatic.com` 的 204 响应；若该地址在多数节点上不可达，会削弱全局熔断，但站点可用性判定仍由各域名的状态探测独立完成。
 5. **v2.1.0 迁移**：旧缓存中的 `results` 完全按 HTTP 状态重新推断，`ok:true` 但状态码非 200/206 的行不再视为可用；没有 200/206 证据的旧映射会被撤销，相关域名回退原路由并在下次访问时重新探测。旧 `nodeStats.openUntil/fails` 会清空并保留为 `legacyOpenUntil/legacyFails`。
-6. 根路径返回 404 的站点无法通过根路径判断节点可用性，会得到 `not_found` 而不是 `ok`；这类域名可能长期「未固定」。这是有意的保守策略，避免把探测路径无效误判为节点可用。
+6. 根路径返回 404/400 的站点不能靠根路径判断节点可用性。v2.5.0 起主文档会用扩展上报的真实页面路径做第二轮兜底；资源域直接用真实资源 URL 复测。若真实路径也无效，会显示「探测路径无效」并保留旧映射，而不是误报节点不可用。
 7. 修改路由规则后，插件会在下一次内核启动时通过规则指纹使全部 active/provisional 缓存失效，并在域名下次访问时重新学习；规则集文件内容的远端更新无法感知，可清空缓存或等 TTL 过期。把域名改为直连/固定节点后同理，需要一次访问触发重算。
 8. 仅通过 `onBeforeCoreStart` 注入，因此导出配置不会带上测速入口和规则集。
 9. 若客户端在运行期间保存了 `plugins.yaml`，手工追加的条目可能被覆盖；建议关闭客户端后安装/升级。
@@ -558,10 +581,23 @@ https://raw.githubusercontent.com/bonaluo/singboxgui/main/plugins.json
 23. **手动覆盖优先且持久化**：浏览器菜单的强制直连/代理保存在 `state.json`，优先于自动判定；强制直连即使实际不可用也不会被自动撤销，需要手动恢复自动。
 24. **本地服务是信任边界**：HTTP 服务只监听 `127.0.0.1`，使用固定 token；本机其它程序可以伪造上报/覆盖，不要把它当成强安全接口。
 25. **已建立的连接不会自动重路由**：sing-box 规则变化只影响新连接。v2.4.1 会在直连 → 代理/自动、自动直连成功后关闭该域名旧连接；**手动强制直连不关闭旧连接**，因为直连可能不可达，关闭旧代理连接会让站点打不开。手动强制直连前建议先确认直连探测成功，或接受新连接失败的风险。
+26. **资源域纳管是节流的**：所有上报 host 都会进入体验记录，但 entry 创建受 `ResourceOnboardPerReport` / `ResourceOnboardPerHour` / `ResourceDomainMax` 限制，探测受 `ResourceProbePerMinute` / `ResourceProbeCandidates` 限制；长尾资源域可能长期只记录体验而不建条目。
+27. **真实 TTFB 只观测实际节点**：浏览器页面加载只经过一个节点，未观测节点仍需靠探测估计；评分用探测 TTFB 作为替代，真实样本按 `ExperienceWeight` 混入并做缓存/304/Service Worker 排除与 0.5–2 倍钳制，避免一次样本翻转。
+28. **webRequest 是新权限**：扩展用它观察真实状态/失败/TTFB；只保留 host、pathname、状态码、错误码和耗时，不读取 Cookie/请求头/请求体。关闭后仍保留旧的页面耗时上报，但跨域资源没有状态证据。
+29. **证据版本保持 2**：v2.5.0 通过增量字段兼容旧 state；不要把 `statsVersion` 提升到会按 `results` 重建证据的迁移路径，否则真实 `extension_real` 证据会被清掉。
 
 ---
 
 ## 验证记录
+
+v2.5.0 真实体验闭环（插件 62/62、扩展 8/8 通过）：
+
+- 新增 `sanitizeProbeUrl` / `resolveTestUrl`：资源域只用真实路径，主文档根路径优先、第二轮兜底；yt3 头像式长 ID 允许，query/跨 host/未观测 token 拒绝。
+- 新增 `deriveResourceConsensus`：2 条 2xx → ok/high，单条 2xx → ok/medium，单条 404、2xx+403 混合、全 404、缓存均不写证据；2 条 403 → blocked/high。
+- 新增 `rankRows`：真实 TTFB 独立评分，真实慢的观测节点被降权，未观测节点不被系统性扣分；`ExperienceWeight=0` 退化为原评分。
+- 新增 `mergeRows + computeFeasible`：extension_real ok 可覆盖本轮根路径失败；证据-only 节点参与延迟/证据回退。
+- 新增 `handleExperienceReport` 主文档真实 2xx → extension_real + 真实 TTFB；扩展 `webrequest.test.mjs` 覆盖状态/TTFB/sampleUrl、缓存、黑名单错误、关闭开关和错误页报告。
+- `webrequest` 采集在扩展测试中用 `node:vm` 模拟 chrome API；真实 E2E 必须用临时副本 + 高位端口 mock，不能触碰 20124/20125–20134。
 
 v2.4.4 新增页面域名总览与 `/page` 批量接口（50/50 通过）：
 

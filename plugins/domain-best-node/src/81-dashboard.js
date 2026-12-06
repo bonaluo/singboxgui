@@ -132,6 +132,7 @@
             failed: '失败',
             unavailable: '无可行节点',
             no_sample: '无可评分节点',
+            path_invalid: '探测路径无效',
             invalid: '已失效',
           }
           return map[status] || status
@@ -147,7 +148,7 @@
               const color =
                 value === 'active' || value === 'direct'
                   ? 'green'
-                  : value === 'expired' || value === 'no_sample' || value === 'provisional'
+                  : value === 'expired' || value === 'no_sample' || value === 'path_invalid' || value === 'provisional'
                     ? 'orange'
                     : value === 'refreshing' || value === 'pending'
                       ? 'blue'
@@ -221,9 +222,11 @@
                 ? expired
                   ? 'expired'
                   : 'direct'
-                : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
-                  ? 'no_sample'
-                  : entry.status === 'active' && expired
+                : entry.status === 'unavailable' && entry.unavailableReason === 'probe-path-invalid'
+                  ? 'path_invalid'
+                  : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
+                    ? 'no_sample'
+                    : entry.status === 'active' && expired
                     ? mapped
                       ? 'expired'
                       : 'stale'

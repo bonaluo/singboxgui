@@ -63,6 +63,17 @@ const EXPORTED = [
   'experienceStateFor',
   'experienceRequestHandler',
   'recordActualRoute',
+  'deriveResourceConsensus',
+  'mergeEvidenceMaps',
+  'rankRows',
+  'mergeRows',
+  'sanitizeProbeUrl',
+  'probeUrlFresh',
+  'resolveTestUrl',
+  'onboardResourceHost',
+  'applyExtensionEvidence',
+  'rememberRealTtfb',
+  'evidenceRouteFor',
 ]
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -2266,6 +2277,537 @@ test('handleExperienceReport：按实际连接链路归因，旧代理连接的�
     assert.ok(!state.experience['stale.example.com'].blockDirectUntil)
   } finally {
     globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// v2.5.0 真实资源路径 / extension_real / 资源域证据
+// ---------------------------------------------------------------------------
+
+test('sanitizeProbeUrl：允许 yt3 头像式长 ID，拒绝 query、跨 host、根路径和未观测 token', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const avatar = 'https://yt3.ggpht.com/20M8440sJbNauZZ6LHG6qYkYwDbJdric4B4yDwTjmQz11YmjN1syNHRqIGbJmnxrPNJ99j-8=s68-c-k-c0x00ffffff-no-rj'
+    assert.equal(internals.sanitizeProbeUrl(avatar, 'yt3.ggpht.com', 'img', 200), avatar)
+    const thumb = 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg'
+    assert.equal(internals.sanitizeProbeUrl(thumb, 'i.ytimg.com', 'img', 0), thumb)
+    assert.equal(internals.sanitizeProbeUrl(`${thumb}?token=1`, 'i.ytimg.com', 'img', 200), '')
+    assert.equal(internals.sanitizeProbeUrl(thumb, 'evil.example.com', 'img', 200), '')
+    assert.equal(internals.sanitizeProbeUrl('https://i.ytimg.com/', 'i.ytimg.com', 'img', 200), '')
+    assert.equal(
+      internals.sanitizeProbeUrl(
+        'https://cdn.example.com/a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6',
+        'cdn.example.com',
+        'fetch',
+        0,
+      ),
+      '',
+    )
+  } finally {
+    closeTimers()
+  }
+})
+
+test('resolveTestUrl：资源域只用真实路径，主文档根路径优先、第二轮才用真实路径', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const settings = internals.readConfig()
+    settings.realPathProbe = true
+    settings.probeUrlMaxAgeMs = 7 * 24 * 60 * 60 * 1000
+    const resource = {
+      origin: 'resource',
+      probeUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+      probeUrlAt: Date.now(),
+      probeUrlFailStreak: 0,
+      scope: { port: 443 },
+    }
+    assert.equal(internals.resolveTestUrl('i.ytimg.com', resource, settings, 1).kind, 'real')
+    assert.deepEqual(internals.resolveTestUrl('i.ytimg.com', { ...resource, probeUrl: '' }, settings, 1), {
+      url: '',
+      kind: 'missing',
+    })
+    const main = {
+      origin: 'main',
+      probeUrl: 'https://example.com/article',
+      probeUrlAt: Date.now(),
+      probeUrlFailStreak: 0,
+      scope: { port: 443 },
+    }
+    assert.equal(internals.resolveTestUrl('example.com', main, settings, 1).kind, 'root')
+    assert.equal(internals.resolveTestUrl('example.com', main, settings, 2).kind, 'real')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('deriveResourceConsensus：只接受域名级共识，单条 4xx 不写证据', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const okHigh = internals.deriveResourceConsensus(
+      { requests: 3, cached: 0, failedNetwork: 0, statuses: { 200: 3 } },
+      'pinned',
+    )
+    assert.equal(okHigh.class, 'ok')
+    assert.equal(okHigh.confidence, 'high')
+    assert.equal(okHigh.source, 'extension_real')
+    const okSingle = internals.deriveResourceConsensus(
+      { requests: 1, cached: 0, failedNetwork: 0, statuses: { 200: 1 } },
+      'single',
+    )
+    assert.equal(okSingle.class, 'ok')
+    assert.equal(okSingle.confidence, 'medium')
+    assert.equal(
+      internals.deriveResourceConsensus(
+        { requests: 1, cached: 0, failedNetwork: 0, statuses: { 404: 1 } },
+        'single',
+      ),
+      null,
+    )
+    assert.equal(
+      internals.deriveResourceConsensus(
+        { requests: 2, cached: 0, failedNetwork: 0, statuses: { 200: 1, 403: 1 } },
+        'pinned',
+      ),
+      null,
+    )
+    const blocked = internals.deriveResourceConsensus(
+      { requests: 2, cached: 0, failedNetwork: 0, statuses: { 403: 2 } },
+      'pinned',
+    )
+    assert.equal(blocked.class, 'blocked')
+    assert.equal(blocked.confidence, 'high')
+    const network = internals.deriveResourceConsensus(
+      { requests: 2, cached: 0, failedNetwork: 2, statuses: {} },
+      'pinned',
+    )
+    assert.equal(network.class, 'network_error')
+    assert.equal(network.confidence, 'medium')
+    assert.equal(
+      internals.deriveResourceConsensus(
+        { requests: 2, cached: 2, failedNetwork: 0, statuses: {} },
+        'pinned',
+      ),
+      null,
+    )
+  } finally {
+    closeTimers()
+  }
+})
+
+test('rankRows：真实 TTFB 独立评分会惩罚真实慢的观测节点，未观测节点不被系统性扣分', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const now = Date.now()
+    const rows = [
+      { node: 'A', delay: 100, speedKbps: 1000, failureClass: 'ok', availabilityOk: true },
+      { node: 'B', delay: 120, speedKbps: 900, failureClass: 'ok', availabilityOk: true },
+    ]
+    const ranked = internals.rankRows('Balanced', rows, {
+      experienceWeight: 0.5,
+      realTtfb: {
+        A: { p50Ms: 800, n: 3, lastAt: now },
+      },
+    })
+    assert.equal(ranked[0].node, 'B', 'A 的真实 TTFB 很慢，应被降权')
+    assert.ok(Number.isFinite(ranked[0].rankScore))
+    const off = internals.rankRows('Balanced', rows, { experienceWeight: 0 })
+    assert.ok(off.every((row) => Number.isFinite(row.rankScore)))
+  } finally {
+    closeTimers()
+  }
+})
+
+test('mergeRows + computeFeasible：extension_real ok 可以覆盖本轮根路径失败', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const now = Date.now()
+    const evidence = {
+      A: internals.makeEvidence('ok', 'high', 'extension_real', 200, 'real_page_ok', now),
+    }
+    const rows = internals.mergeRows(
+      [
+        {
+          node: 'A',
+          failureClass: 'not_found',
+          confidence: 'medium',
+          source: 'root_probe',
+          status: 404,
+          availabilityOk: false,
+          bytes: 0,
+          error: 'HTTP 404',
+          at: now,
+        },
+      ],
+      [{ node: 'A', latencyOk: true, delay: 120, failureClass: 'reachable', at: now }],
+      new Map(),
+      'Balanced',
+      { evidence },
+    )
+    assert.equal(rows[0].failureClass, 'ok')
+    assert.equal(rows[0].availabilityOk, true)
+    const result = internals.computeFeasible({
+      rows,
+      evidence,
+      candidates: ['A'],
+      metric: 'Balanced',
+      incumbent: null,
+      previous: null,
+      realTtfb: {},
+      experienceWeight: 0,
+      testUrlKind: 'root',
+    })
+    assert.equal(result.best?.node, 'A')
+    assert.equal(result.counts.ok, 1)
+  } finally {
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：主文档 2xx 写入 extension_real 并记录真实 TTFB', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  const now = Date.now()
+  state.domains['real.example.com'] = {
+    domain: 'real.example.com',
+    status: 'active',
+    chosen: 'A',
+    mode: 'proxy',
+    scope: {
+      kind: 'rule',
+      rule: 'domain_suffix=real.example.com => route(🚀 节点选择)',
+      outbound: '🚀 节点选择',
+      port: 443,
+      network: 'tcp',
+      fingerprint: 'x',
+    },
+    candidates: ['A'],
+    fingerprint: 'x',
+    nodeAvailability: {},
+    results: [],
+    feasible: [],
+    availability: null,
+    expiresAt: now + 60 * 1000,
+    createdAt: now,
+    updatedAt: now,
+    lastSeenAt: now,
+    origin: 'main',
+    realTtfb: {},
+    probeUrl: '',
+    probeUrlAt: 0,
+    probeUrlFailStreak: 0,
+  }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              metadata: { host: 'real.example.com' },
+              chains: ['A', '🚀 节点选择'],
+              rule: 'domain_suffix=real.example.com => route(🚀 节点选择)',
+              start: new Date().toISOString(),
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'real.example.com',
+      url: 'https://real.example.com/page',
+      nav: { ttfbMs: 150, loadMs: 500, startAt: Date.now() - 1000, status: 200, failed: false },
+      resources: { count: 0, bytes: 0, hosts: [] },
+      net: { v: 1, mainFrame: { status: 200, failed: false, ttfbMs: 140 }, hosts: [] },
+    })
+    assert.equal(result.ok, true)
+    const entry = state.domains['real.example.com']
+    assert.equal(entry.nodeAvailability.A.class, 'ok')
+    assert.equal(entry.nodeAvailability.A.source, 'extension_real')
+    assert.ok(entry.realTtfb.A.p50Ms > 0)
+    assert.equal(entry.verification.source, 'extension_real')
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：资源域 onboarding 并写入单条真实 2xx 证据', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  runtime.disposed = true // 只验证入库，不让 pump 真的探测
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              metadata: { host: 'i.ytimg.com', destinationPort: 443, network: 'tcp' },
+              chains: ['A', '🚀 节点选择'],
+              rule: 'rule_set=youtube-geosite.json => route(🚀 节点选择)',
+              start: new Date().toISOString(),
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'www.youtube.com',
+      url: 'https://www.youtube.com/watch',
+      nav: { ttfbMs: 100, startAt: Date.now() - 1000, status: 200 },
+      resources: {
+        count: 1,
+        bytes: 76354,
+        maxMs: 80,
+        hosts: [
+          {
+            host: 'i.ytimg.com',
+            count: 1,
+            bytes: 76354,
+            maxTtfbMs: 66,
+            maxMs: 80,
+            sampleUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+            sampleType: 'img',
+            sampleStatus: 0,
+          },
+        ],
+      },
+      net: {
+        v: 1,
+        mainFrame: { status: 200, failed: false, ttfbMs: 90 },
+        hosts: [
+          {
+            host: 'i.ytimg.com',
+            requests: 1,
+            completed: 1,
+            failed: 0,
+            cached: 0,
+            failedNetwork: 0,
+            statuses: { 200: 1 },
+            ttfbP50Ms: 66,
+            sampleUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg',
+            sampleType: 'img',
+            sampleStatus: 200,
+          },
+        ],
+      },
+    })
+    assert.equal(result.ok, true)
+    const entry = state.domains['i.ytimg.com']
+    assert.ok(entry, '资源域应被纳管')
+    assert.equal(entry.origin, 'resource')
+    assert.equal(entry.probeUrl, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')
+    assert.equal(entry.nodeAvailability.A.class, 'ok')
+    assert.equal(entry.nodeAvailability.A.source, 'extension_real')
+    assert.equal(state.experience['i.ytimg.com'].sampleUrl, entry.probeUrl)
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('classifyResult：real_path_probe 的 404 是路径无效，2xx 是 ok high', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const invalid = internals.classifyResult({ source: 'real_path_probe', status: 404 })
+    assert.equal(invalid.failureClass, 'probe_path_invalid')
+    assert.equal(invalid.confidence, 'low')
+    const ok = internals.classifyResult({ source: 'real_path_probe', status: 200 })
+    assert.equal(ok.failureClass, 'ok')
+    assert.equal(ok.confidence, 'high')
+    const blocked403 = internals.classifyResult({ source: 'real_path_probe', status: 403 })
+    assert.equal(blocked403.failureClass, 'ambiguous')
+    assert.equal(blocked403.confidence, 'low')
+    const upgraded = internals.upgradeControlledBlock(
+      internals.makeEvidence('ambiguous', 'low', 'real_path_probe', 403, 'real', Date.now()),
+      true,
+    )
+    assert.equal(upgraded.class, 'ambiguous', '真实路径 403 不应被受控对照升级为 blocked')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('computeFeasible：资源域只探测部分候选时，全 probe_path_invalid 仍给出 probe-path-invalid', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    const now = Date.now()
+    const evidence = {
+      A: internals.makeEvidence('probe_path_invalid', 'low', 'real_path_probe', 404, 'real_path_invalid', now),
+      B: internals.makeEvidence('probe_path_invalid', 'low', 'real_path_probe', 404, 'real_path_invalid', now),
+    }
+    const result = internals.computeFeasible({
+      rows: [],
+      evidence,
+      candidates: ['A', 'B', 'C'],
+      probeCandidates: ['A', 'B'],
+      metric: 'Balanced',
+      incumbent: null,
+      previous: null,
+      realTtfb: {},
+      experienceWeight: 0,
+      testUrlKind: 'real',
+    })
+    assert.equal(result.best, null)
+    assert.equal(result.emptyReason, 'probe-path-invalid')
+  } finally {
+    closeTimers()
+  }
+})
+
+test('sanitizeProbeUrl：百分号编码的 auth/token 路径不能绕过', () => {
+  const { internals, closeTimers } = createHarness()
+  try {
+    assert.equal(
+      internals.sanitizeProbeUrl(
+        'https://cdn.example.com/%74oken/app.js',
+        'cdn.example.com',
+        'script',
+        200,
+      ),
+      '',
+    )
+    assert.equal(
+      internals.sanitizeProbeUrl(
+        'https://cdn.example.com/assets/%73ession/app.js',
+        'cdn.example.com',
+        'script',
+        200,
+      ),
+      '',
+    )
+  } finally {
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：主文档来自缓存时不写 extension_real 证据', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  const now = Date.now()
+  state.domains['cache.example.com'] = {
+    domain: 'cache.example.com',
+    status: 'active',
+    chosen: 'A',
+    mode: 'proxy',
+    scope: {
+      kind: 'rule',
+      rule: 'domain_suffix=cache.example.com => route(🚀 节点选择)',
+      outbound: '🚀 节点选择',
+      port: 443,
+      network: 'tcp',
+      fingerprint: 'x',
+    },
+    candidates: ['A'],
+    fingerprint: 'x',
+    nodeAvailability: {},
+    results: [],
+    feasible: [],
+    availability: null,
+    expiresAt: now + 60 * 1000,
+    createdAt: now,
+    updatedAt: now,
+    lastSeenAt: now,
+    origin: 'main',
+    realTtfb: {},
+    probeUrl: '',
+    probeUrlAt: 0,
+    probeUrlFailStreak: 0,
+  }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              metadata: { host: 'cache.example.com' },
+              chains: ['A', '🚀 节点选择'],
+              rule: 'domain_suffix=cache.example.com => route(🚀 节点选择)',
+              start: new Date().toISOString(),
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'cache.example.com',
+      url: 'https://cache.example.com/page',
+      nav: { ttfbMs: 1, loadMs: 2, startAt: Date.now() - 1000, status: 200 },
+      resources: { count: 0, bytes: 0, hosts: [] },
+      net: {
+        v: 1,
+        mainFrame: { status: 200, failed: false, ttfbMs: 1, fromCache: true },
+        hosts: [],
+      },
+    })
+    assert.equal(result.ok, true)
+    const entry = state.domains['cache.example.com']
+    assert.equal(entry.nodeAvailability.A, undefined, '缓存主文档不能写 ok 证据')
+    assert.equal(entry.realTtfb.A, undefined, '缓存主文档不能写真实 TTFB')
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('onboardResourceHost：没有真实资源 URL 时不占预算、不建条目', () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.disposed = true
+  state.domains = {}
+  state.resourceBudget = { hourStart: 0, onboarded: 0 }
+  const settings = internals.readConfig()
+  const hostExp = {}
+  const entry = internals.onboardResourceHost(
+    'cdn.example.com',
+    {
+      sampleUrl: '',
+      sampleType: '',
+      sampleStatus: 0,
+      count: 1,
+      bytes: 0,
+      maxTtfb: 0,
+      maxMs: 0,
+      firstAt: Date.now(),
+      hostExp,
+    },
+    {
+      route: 'proxy',
+      chain: 'A',
+      chains: ['A', '🚀 节点选择'],
+      rule: 'rule_set=test => route(🚀 节点选择)',
+      source: 'live',
+      network: 'tcp',
+    },
+    settings,
+    Date.now(),
+  )
+  try {
+    assert.equal(entry, null)
+    assert.equal(state.domains['cdn.example.com'], undefined)
+    assert.equal(state.resourceBudget.onboarded, 0)
+    assert.equal(hostExp.pendingOnboard.reason, 'missing-probe-url')
+  } finally {
     closeTimers()
   }
 })

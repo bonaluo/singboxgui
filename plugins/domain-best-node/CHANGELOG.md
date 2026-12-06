@@ -1,5 +1,29 @@
 # 变更记录
 
+## v2.5.0（2026-12-06）
+
+### 新增
+
+- **真实体验证据**：扩展通过 `webRequest` 上报真实请求状态、失败与 TTFB；插件把主文档/资源域的真实 2xx、403、网络失败写成 `extension_real` 证据。资源域只接受域名级共识，单条资源 4xx、400/404/405/410/501、缓存/304/Service Worker 响应不写证据。
+- **真实资源路径复测**：扩展为每个 host 选择真实资源 URL（origin+pathname，剥离 query/hash）；资源域用它复测全部候选，主文档根路径全部 400/404 时第二轮兜底。探测路径无效会显示「探测路径无效」并保留旧映射，解决 CDN 根路径导致「无可行节点」的假阴性。
+- **真实 TTFB 独立评分**：真实 TTFB 按 `ExperienceWeight`（默认 25%）与原有指标分混合；单样本减半，缓存/304/Service Worker 排除并做 0.5–2 倍钳制，避免一次样本翻转。
+- **资源域逐步纳管**：所有上报 host 先进入体验记录；资源域 entry 按每页/每小时预算创建，单次探测最多 12 个候选、每分钟最多 2 个资源任务，资源条目优先淘汰。
+- 新增配置项：`ExperienceRealEvidence`、`ExperienceWeight`、`RealPathProbe`、`ResourceDomains`、`ResourceDomainMax`、`ResourceOnboardPerReport`、`ResourceOnboardPerHour`、`ResourceProbePerMinute`、`ResourceProbeCandidates`、`ResourceProbeCooldownMinutes`、`ResourceQualityProbe`、`ProbeUrlMaxAgeDays`。
+- 扩展版本升至 `1.4.0`：新增 `webRequest` 权限、`shared.js`、`webrequest.js`、设置页开关；`/report` 增加 `schema=2`、`net`、`sampleUrl` 等可选字段，旧插件忽略新字段。
+
+### 修复
+
+- **证据与探测行不一致**：新鲜 `extension_real` ok 证据可以覆盖本轮根路径失败；`evidence_only` 行可用真实 TTFB 参与延迟/证据回退，不再永久 `unavailable`。
+- **计算期间报告竞态**：计算结束前重新合并 `entry.nodeAvailability`，扩展在计算期间写入的真实证据不会被整表覆盖。
+- **400 分类**：根路径/真实路径的 400 归为 `probe_path_invalid`，不再落入笼统的 `unknown`。
+- **资源域缺真实 URL**：跳过探测并保留旧映射，不进入 `unavailable`。
+
+### 验证
+
+- `tests/availability.test.mjs` 62/62 通过（新增真实路径校验、资源共识、真实 TTFB 评分、证据覆盖探测失败、主文档真实证据用例）。
+- `browser-extension/tests/webrequest.test.mjs` 8/8 通过（状态/TTFB/sampleUrl、缓存排除、错误黑名单、关闭开关、错误页报告）。
+- 构建一致性、`node --check`、宿主加载冒烟与 `release.mjs --check` 通过；配置键集合校验已加入 release 检查。
+
 ## v2.4.4（2026-12-06）
 
 ### 新增

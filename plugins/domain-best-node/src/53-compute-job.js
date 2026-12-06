@@ -1,3 +1,10 @@
+  const markResourceProbe = (entry, settings, cooldownMs = settings.resourceProbeCooldownMs) => {
+    if (!entry || entry.origin !== 'resource') return
+    const now = Date.now()
+    entry.lastProbeAt = now
+    entry.nextProbeAt = now + (Number(cooldownMs) || 0)
+  }
+
   const computeJob = async (job) => {
     const settings = readConfig()
     const epoch = runtime.metricEpoch
@@ -106,8 +113,20 @@
     entry = state.domains[domain]
 
     const incumbent = previous?.chosen && runtime.slots[previous.chosen] !== undefined ? previous.chosen : null
-    const testUrl = buildTestUrl(domain, scope.port)
+    let test = resolveTestUrl(domain, entry, settings, 1)
+    if (!test.url) {
+      entry.refreshing = false
+      entry.reason = '缺少真实资源 URL，等待扩展上报'
+      entry.testUrl = ''
+      entry.testUrlKind = 'missing'
+      markResourceProbe(entry, settings, 0)
+      scheduleSave()
+      log('info', `跳过 ${domain}：${entry.reason}`)
+      return
+    }
+    let testUrl = test.url
     entry.testUrl = testUrl
+    entry.testUrlKind = test.kind
 
     // 实际体验/浏览器菜单的覆盖优先于探测策略：强制直连、强制代理或体验慢暂停直连
     const directOverride = state.overrides[domain]
@@ -185,19 +204,97 @@
           (a, b) => (healthGate.has(b) ? 1 : 0) - (healthGate.has(a) ? 1 : 0),
         )
       : candidates.slice()
+    let probeCandidates = ordered
+    if (
+      entry.origin === 'resource' &&
+      ordered.length > settings.resourceProbeCandidates
+    ) {
+      const keep = new Set()
+      if (incumbent) keep.add(incumbent)
+      for (const row of (previous?.feasible || []).slice(0, 6)) {
+        const node = typeof row === 'string' ? row : row?.node
+        if (node) keep.add(node)
+      }
+      for (const node of ordered) {
+        if (keep.size >= settings.resourceProbeCandidates) break
+        keep.add(node)
+      }
+      probeCandidates = ordered.filter((node) => keep.has(node)).slice(0, settings.resourceProbeCandidates)
+    }
 
     const evidence = { ...(previous?.nodeAvailability || {}) }
     let probeRows = []
     let latencyRows = []
     let qualityMap = new Map()
     try {
-      probeRows = await runAvailabilityProbe(ordered, testUrl, settings, evidence)
+      probeRows = await runAvailabilityProbe(
+        probeCandidates,
+        testUrl,
+        settings,
+        evidence,
+        test.kind === 'real' ? 'real_path_probe' : 'root_probe',
+      )
+      // 主文档根路径全部 400/404 时，用扩展提供的真实资源路径再测一轮
+      if (test.kind === 'root' && probeRows.length && !runtime.stopRequested) {
+        const pathProblems = probeRows.every((row) =>
+          ['probe_path_invalid', 'not_found', 'ambiguous', 'auth_required'].includes(
+            row.failureClass,
+          ),
+        )
+        if (pathProblems) {
+          const real = resolveTestUrl(domain, entry, settings, 2)
+          if (real.kind === 'real') {
+            const realRows = await runAvailabilityProbe(
+              probeCandidates,
+              real.url,
+              settings,
+              evidence,
+              'real_path_probe',
+            )
+            if (realRows.length && realRows.every((row) => row.failureClass === 'probe_path_invalid')) {
+              entry.probeUrlFailStreak = Number(entry.probeUrlFailStreak || 0) + 1
+              entry.probeUrlInvalidAt = Date.now()
+              if (entry.probeUrlFailStreak >= 2) {
+                entry.probeUrl = ''
+                entry.probeUrlAt = 0
+              }
+            }
+            const signal = realRows.some((row) =>
+              ['ok', 'blocked', 'ambiguous', 'auth_required'].includes(row.failureClass),
+            )
+            if (signal) {
+              test = real
+              testUrl = real.url
+              entry.testUrl = testUrl
+              entry.testUrlKind = 'real'
+              probeRows = realRows
+              entry.rootPathInvalidUntil = Date.now() + 24 * 60 * 60 * 1000
+            }
+          }
+        }
+      }
+      if (test.kind === 'real') {
+        if (probeRows.length && probeRows.every((row) => row.failureClass === 'probe_path_invalid')) {
+          entry.probeUrlFailStreak = Number(entry.probeUrlFailStreak || 0) + 1
+          entry.probeUrlInvalidAt = Date.now()
+          if (entry.probeUrlFailStreak >= 2) {
+            entry.probeUrl = ''
+            entry.probeUrlAt = 0
+          }
+        } else if (probeRows.some((row) => ['ok', 'blocked'].includes(row.failureClass))) {
+          entry.probeUrlFailStreak = 0
+        }
+      }
       const derived = latencyRowsFromProbe(probeRows)
       latencyRows = derived.rows
       if (derived.missing.length && !runtime.stopRequested) {
         latencyRows = latencyRows.concat(await runLatencyTests(derived.missing, testUrl, settings))
       }
-      if (settings.metric !== 'Latency' && !runtime.stopRequested) {
+      if (
+        settings.metric !== 'Latency' &&
+        !runtime.stopRequested &&
+        (entry.origin !== 'resource' || settings.resourceQualityProbe)
+      ) {
         qualityMap = await runQualityTests(
           domain,
           candidates,
@@ -237,15 +334,27 @@
       return
     }
 
-    const mergedEvidence = pruneEvidence(evidence, candidates, Date.now())
-    const rows = mergeRows(probeRows, latencyRows, qualityMap, settings.metric)
+    // 计算期间扩展可能写入了新的 extension_real 证据：合并进来，避免被本轮快照覆盖
+    const latestEvidence = state.domains[domain]?.nodeAvailability || {}
+    const mergedEvidence = pruneEvidence(
+      mergeEvidenceMaps(latestEvidence, evidence),
+      candidates,
+      Date.now(),
+    )
+    const rows = mergeRows(probeRows, latencyRows, qualityMap, settings.metric, {
+      evidence: mergedEvidence,
+    })
     const result = computeFeasible({
       rows,
       evidence: mergedEvidence,
       candidates,
+      probeCandidates,
       metric: settings.metric,
       incumbent,
       previous: entry,
+      realTtfb: entry.realTtfb,
+      experienceWeight: settings.experienceWeight,
+      testUrlKind: test.kind,
     })
 
     entry.nodeAvailability = mergedEvidence
@@ -266,6 +375,26 @@
     entry.lastSeenAt = Date.now()
     entry.refreshing = false
 
+    if (
+      !result.best &&
+      entry.origin === 'resource' &&
+      (result.emptyReason === 'probe-path-invalid' || result.emptyReason === 'real-path-ambiguous')
+    ) {
+      // 资源域真实路径失效或被 WAF 拒绝：保留旧映射，等下次页面加载重新采样，不按“无可行节点”撤销
+      entry.refreshing = false
+      entry.status =
+        entry.chosen && Number(entry.expiresAt) > Date.now() ? 'active' : 'stale'
+      entry.unavailableReason = ''
+      entry.reason =
+        result.emptyReason === 'probe-path-invalid'
+          ? '探测路径无效，保留旧映射并等待新的真实资源 URL'
+          : '真实路径返回 403/401，保留旧映射并等待新的真实资源 URL'
+      markResourceProbe(entry, settings, Math.min(settings.resourceProbeCooldownMs, 30 * 60 * 1000))
+      scheduleSave()
+      log('info', `保留 ${domain} 的旧映射：${entry.reason}`)
+      return
+    }
+
     if (!result.best) {
       entry.lastChosen = previous?.chosen || entry.chosen || entry.lastChosen || null
       entry.chosen = null
@@ -279,6 +408,7 @@
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason] || '无可行节点'
       removeMapping(domain)
       clearFallbackFor(domain)
+      markResourceProbe(entry, settings, 0)
       evictDomains()
       log(
         'warn',
@@ -298,6 +428,7 @@
       entry.reason = '选中的节点已不在当前配置中'
       removeMapping(domain)
       clearFallbackFor(domain)
+      markResourceProbe(entry, settings, 0)
       log('warn', `计算完成但节点 ${result.best.node} 已不存在，丢弃 ${domain} 的结果`)
       scheduleSave()
       return
@@ -316,6 +447,7 @@
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason]
       removeMapping(domain)
       clearFallbackFor(domain)
+      markResourceProbe(entry, settings, 0)
       scheduleSave()
       return
     }
@@ -326,22 +458,22 @@
     entry.provisionalUntil = 0
     entry.provisionalAt = 0
     entry.fallbackTag = ''
-    entry.score =
-      settings.metric === 'Latency' || result.latencyFallback
-        ? null
-        : Number.isFinite(result.best.score)
-          ? result.best.score
-          : null
+    entry.score = Number.isFinite(result.best.rankScore)
+      ? result.best.rankScore
+      : Number.isFinite(result.best.score)
+        ? result.best.score
+        : null
     entry.status = 'active'
     entry.expiresAt = Math.min(Date.now() + settings.ttlMs, Number(verification.expiresAt))
     entry.unavailableReason = ''
     entry.reason =
-      (result.latencyFallback ? '无有效测速样本，已按延迟在可行节点内回退' : '') ||
+      (result.latencyFallback ? '无有效测速样本，已按证据/延迟回退到可行节点' : '') ||
       (result.kept ? '保持当前节点（挑战者优势不足）' : '') ||
       (healthFallback ? '健康探测整体失败，已回退为全量候选' : '')
     entry.failCount = 0
     entry.retryCount = 0
     applyMapping(domain, entry.chosen)
+    markResourceProbe(entry, settings)
     evictDomains()
 
     const detail =

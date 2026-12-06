@@ -45,7 +45,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.4.4'
+const DAO_PLUGIN_VERSION = 'v2.5.0'
 const DAO_STATS_VERSION = 2
 // 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
 const DAO_DIRECT_OUTBOUND = 'direct'
@@ -84,6 +84,13 @@ const DAO_NOT_FOUND_TTL_MS = 10 * 60 * 1000
 const DAO_SERVER_ERROR_TTL_MS = 5 * 60 * 1000
 const DAO_NETWORK_TTL_MS = 5 * 60 * 1000
 const DAO_UNKNOWN_TTL_MS = 5 * 60 * 1000
+// 扩展真实证据：页面每次加载都会刷新；ok 用较短 TTL，blocked 保留更久
+const DAO_EXTENSION_OK_TTL_MS = 15 * 60 * 1000
+const DAO_EXTENSION_BLOCKED_TTL_MS = 30 * 60 * 1000
+const DAO_EXTENSION_NETWORK_TTL_MS = 10 * 60 * 1000
+const DAO_PATH_INVALID_TTL_MS = 5 * 60 * 1000
+const DAO_REAL_TTFB_FRESH_MS = 30 * 60 * 1000
+const DAO_REAL_TTFB_MAX_AGE_MS = 24 * 60 * 60 * 1000
 const DAO_HEALTH_TTL_MS = 10 * 60 * 1000
 const DAO_HEALTH_RETRY_MS = 60 * 1000
 const DAO_GLOBAL_OPEN_MS = 10 * 60 * 1000
@@ -111,14 +118,17 @@ const DAO_SOURCE_RANK = {
   health_probe: 0,
   delay_probe: 1,
   root_probe: 2,
-  quality_probe: 3,
-  extension_real: 4,
+  real_path_probe: 3,
+  quality_probe: 4,
+  extension_real: 5,
 }
 const DAO_EMPTY_REASON_TEXT = {
   'no-candidates': '没有候选节点',
   'all-blocked': '所有候选都被该站点拒绝（403/451）',
   'root-probe-ambiguous': '根路径探测 403/401，无法判定节点是否可用',
   'root-path-not-found': '根路径探测 404，探测路径无效',
+  'real-path-ambiguous': '真实路径探测 403/401，无法判定节点是否可用',
+  'probe-path-invalid': '探测路径无效（400/404），未判定节点不可用',
   'site-error': '站点返回 5xx',
   'rate-limited': '站点限流（429）',
   'all-network-error': '所有候选网络不可达',

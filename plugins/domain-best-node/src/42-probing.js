@@ -1,5 +1,11 @@
   /** 全候选廉价状态探测：任何指标都先执行，避免只测延迟前 N 导致后面的 200 永远进不了可行集 */
-  const runAvailabilityProbe = async (candidates, testUrl, settings, evidence) => {
+  const runAvailabilityProbe = async (
+    candidates,
+    testUrl,
+    settings,
+    evidence,
+    source = 'root_probe',
+  ) => {
     const rows = new Array(candidates.length)
     await Plugins.asyncPool(
       Math.min(8, Math.max(1, settings.latencyConcurrency)),
@@ -45,7 +51,7 @@
           }
         }
         const classified = classifyResult({
-          source: 'root_probe',
+          source,
           status: result.status,
           error: result.error,
           cancelled: result.cancelled,
@@ -66,7 +72,7 @@
       let ev = makeEvidence(
         row.failureClass,
         row.confidence,
-        row.source,
+        source,
         row.status,
         row.reason,
         row.at,
@@ -126,7 +132,10 @@
   /** 带滞回的选优：挑战者必须有明显优势才替换当前节点 */
   const chooseBest = (metric, rows, incumbent) => {
     const scored = rows
-      .map((row) => ({ row, score: scoreOf(metric, row) }))
+      .map((row) => ({
+        row,
+        score: Number.isFinite(row.rankScore) ? row.rankScore : scoreOf(metric, row),
+      }))
       .filter((item) => Number.isFinite(item.score))
       .sort((a, b) => b.score - a.score)
     if (!scored.length) return { best: null, kept: false }
@@ -137,12 +146,17 @@
     if (current === top) return { best: top.row, kept: false }
 
     if (metric === 'Latency') {
-      const gain = Number(current.row.delay) - Number(top.row.delay)
-      const ratio = gain / Math.max(1, Number(current.row.delay))
+      const currentDelay = Number(current.row.effectiveDelay ?? current.row.delay)
+      const topDelay = Number(top.row.effectiveDelay ?? top.row.delay)
+      const gain = currentDelay - topDelay
+      const ratio = gain / Math.max(1, currentDelay)
       if (gain >= 10 && ratio >= 0.15) return { best: top.row, kept: false }
       return { best: current.row, kept: true }
     }
     if (top.score >= current.score * 1.2) return { best: top.row, kept: false }
+    if (Number.isFinite(top.row.rankScore) && top.score - current.score >= 8) {
+      return { best: top.row, kept: false }
+    }
     return { best: current.row, kept: true }
   }
 

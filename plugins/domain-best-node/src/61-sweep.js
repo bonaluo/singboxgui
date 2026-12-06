@@ -152,6 +152,40 @@
     }
     if (queued) log('debug', `周期检查：已加入重算队列 ${queued} 个域名`)
 
+    // 资源域长尾：把因每页/每小时预算被延后的 host 继续纳管
+    if (settings.resourceDomains) {
+      let onboarded = 0
+      for (const [host, exp] of Object.entries(state.experience || {})) {
+        if (onboarded >= settings.resourceOnboardPerReport) break
+        if (!exp || typeof exp !== 'object' || !exp.resource) continue
+        if (state.domains[host]) continue
+        const route = actualRouteFor(host, {})
+        if (!route || !['live', 'recent'].includes(String(route.source || ''))) continue
+        const entry = onboardResourceHost(
+          host,
+          {
+            sampleUrl: exp.sampleUrl,
+            sampleType: exp.sampleType,
+            sampleStatus: exp.sampleStatus,
+            count: exp.resourceCount,
+            bytes: exp.resourceBytes,
+            maxTtfb: exp.ttfbMs,
+            maxMs: exp.loadMs,
+            firstAt: exp.at,
+            hostExp: exp,
+          },
+          route,
+          settings,
+          now,
+        )
+        if (entry) {
+          delete exp.pendingOnboard
+          onboarded++
+        }
+      }
+      if (onboarded) log('debug', `周期检查：继续纳管 ${onboarded} 个资源域`)
+    }
+
     // 节点健康/熔断记录只保留当前配置内节点
     for (const tag of Object.keys(state.nodeHealth)) {
       if (!proxies[tag] && now - Number(state.nodeHealth[tag]?.at || 0) > 24 * 60 * 60 * 1000) {

@@ -53,6 +53,17 @@ if (yamlVersion !== version) problems.push(`entry.yaml version=${yamlVersion} �
 if (yamlHash !== sha256) problems.push(`entry.yaml hash=${yamlHash} 产物=${sha256}`)
 if (yamlUrl !== RAW_URL) problems.push(`entry.yaml url=${yamlUrl} 期望=${RAW_URL}`)
 
+// 两份索引的 configuration 是手工副本，键集合漂移会让新配置在老安装上缺失
+const jsonKeys = [...new Set((entry.configuration || []).map((item) => item?.key).filter(Boolean))].sort()
+const yamlKeys = [...new Set([...yaml.matchAll(/^\s+key: ([A-Za-z0-9_]+)\s*$/gm)].map((match) => match[1]))].sort()
+if (jsonKeys.join(',') !== yamlKeys.join(',')) {
+  const missing = jsonKeys.filter((key) => !yamlKeys.includes(key))
+  const extra = yamlKeys.filter((key) => !jsonKeys.includes(key))
+  problems.push(
+    `configuration 键集合不一致（plugins.json 缺少：${missing.join(',') || '-'}；entry.yaml 缺少：${extra.join(',') || '-'}）`,
+  )
+}
+
 if (checkMode) {
   if (problems.length) {
     console.error('release --check 失败：')

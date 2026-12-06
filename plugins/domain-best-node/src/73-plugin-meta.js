@@ -228,6 +228,118 @@
         value: '360',
         options: [],
       })
+      ensureItem({
+        id: 'ID_dbn_realevidence',
+        title: '真实体验作为可用性证据',
+        description:
+          '把扩展通过 webRequest 采集到的真实页面/资源 2xx、403、网络失败写成 extension_real 证据。只接受域名级共识，单条资源 4xx 不会写入。默认开启。',
+        key: 'ExperienceRealEvidence',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_expweight',
+        title: '真实 TTFB 评分权重（%）',
+        description:
+          '真实 TTFB 作为独立评分项的权重，默认 25，范围 0–60；0 表示关闭。真实样本只影响排序，不改变可用性判定。',
+        key: 'ExperienceWeight',
+        component: 'Input',
+        value: '25',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_realpath',
+        title: '使用真实资源路径复测',
+        description:
+          '用扩展上报的真实资源 URL 作为探测目标；资源域没有真实路径时跳过探测并保留旧映射，避免根路径 400/404 造成「无可行节点」误判。默认开启。',
+        key: 'RealPathProbe',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resourcedomains',
+        title: '纳管页面资源域',
+        description:
+          '把本页真实加载的资源域（如 CDN、图片域）逐步纳入节点选择。所有域名先记录体验，entry 创建受每小时/每页预算限制。默认开启。',
+        key: 'ResourceDomains',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resdomainmax',
+        title: '资源域条目上限',
+        description: '资源域 entry 的软上限，默认 300；超出后优先淘汰最久未使用的资源域，不影响主文档域名。',
+        key: 'ResourceDomainMax',
+        component: 'Input',
+        value: '300',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resonboardreport',
+        title: '单次报告最多新建资源域',
+        description: '每次页面报告最多新建几个资源域 entry，默认 6；其余先记录体验，后续报告继续纳管。',
+        key: 'ResourceOnboardPerReport',
+        component: 'Input',
+        value: '6',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resonboardhour',
+        title: '每小时最多新建资源域',
+        description: '跨页面累计的资源域 entry 创建上限，默认 40，避免一次浏览产生大量探测任务。',
+        key: 'ResourceOnboardPerHour',
+        component: 'Input',
+        value: '40',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resprobemin',
+        title: '资源域每分钟探测数',
+        description: '资源域计算任务的启动令牌桶，默认每分钟 2 个；主文档不受限。',
+        key: 'ResourceProbePerMinute',
+        component: 'Input',
+        value: '2',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resprobecand',
+        title: '资源域候选上限',
+        description: '资源域每轮最多探测多少个候选，默认 12；会优先保留健康、历史可行和当前节点。',
+        key: 'ResourceProbeCandidates',
+        component: 'Input',
+        value: '12',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resprobecool',
+        title: '资源域探测冷却（分钟）',
+        description: '资源域 active 后主动重探的冷却时间，默认 360 分钟；慢/失败/证据过期仍会触发。',
+        key: 'ResourceProbeCooldownMinutes',
+        component: 'Input',
+        value: '360',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resquality',
+        title: '资源域下载质量测速',
+        description: '资源域默认只做可用性探测和 TTFB 排序；开启后也会做下载质量采样，成本更高。',
+        key: 'ResourceQualityProbe',
+        component: 'Switch',
+        value: false,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_probeurlmaxage',
+        title: '真实资源 URL 有效期（天）',
+        description: '扩展上报的真实资源路径最多复用多少天，默认 7；过期后等下次页面加载重新采样。',
+        key: 'ProbeUrlMaxAgeDays',
+        component: 'Input',
+        value: '7',
+        options: [],
+      })
       const infoItem = next.configuration.find((item) => item && item.key === 'InfoNodePattern')
       if (infoItem) {
         infoItem.description =

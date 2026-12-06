@@ -269,6 +269,21 @@
       if (String(old?.ExperienceSlowMs) !== String(config?.ExperienceSlowMs)) {
         log('info', '实际体验慢阈值已修改，新的上报按新阈值判断')
       }
+      if (
+        String(old?.ExperienceRealEvidence) !== String(config?.ExperienceRealEvidence) ||
+        String(old?.ExperienceWeight) !== String(config?.ExperienceWeight) ||
+        String(old?.RealPathProbe) !== String(config?.RealPathProbe)
+      ) {
+        let queued = 0
+        for (const [domain, entry] of Object.entries(state.domains)) {
+          if (!entry || entry.mode === 'direct' || !entry.scope?.outbound) continue
+          if (entry.refreshing || runtime.inflight.has(domain)) continue
+          if (runtime.queue.some((item) => item.domain === domain)) continue
+          enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-config' })
+          queued++
+        }
+        if (queued) log('info', `真实体验配置已更新，已排队重算 ${queued} 个域名`)
+      }
     } catch (error) {
       log('error', `应用插件配置失败：${error?.message || error}`)
     }

@@ -1,5 +1,7 @@
 'use strict';
 
+importScripts('shared.js', 'webrequest.js');
+
 // 共享浏览器代理：每个 target 对应一个实现 /report、/state、/override 的插件。
 // 以后新增插件时，在这里追加一个 target（name/ports/token）即可。
 const TARGETS = [
@@ -19,6 +21,9 @@ const PAGE_TIMEOUT_MS = 4000
 const STATE_TIMEOUT_MS = 2500
 const OVERRIDE_TIMEOUT_MS = 8000
 const PAGE_DOMAINS_TIMEOUT_MS = 1500
+const REPORT_TIMEOUT_MS = 6000
+const reportedTabs = new Map()
+const fallbackTimers = new Map()
 
 async function request(target, method, url, data, timeoutMs = 0) {
   const headers = {
@@ -88,7 +93,7 @@ async function forwardReport(payload) {
   const results = []
   for (const { target, port } of targets) {
     try {
-      const res = await request(target, 'POST', `http://127.0.0.1:${port}/report`, payload)
+      const res = await request(target, 'POST', `http://127.0.0.1:${port}/report`, payload, REPORT_TIMEOUT_MS)
       results.push({ target: target.name, ok: res.ok, status: res.status })
       if (!res.ok) portCache.delete(target.name)
     } catch (error) {
@@ -277,8 +282,24 @@ function pageDomainsForTab(tabId) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const handle = async () => {
     switch (message?.type) {
-      case 'report':
+      case 'report': {
+        const tabId = sender.tab?.id
+        if (tabId !== undefined && tabId !== null) {
+          reportedTabs.set(tabId, Date.now())
+          const fallbackTimer = fallbackTimers.get(tabId)
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer)
+            fallbackTimers.delete(tabId)
+          }
+          if (reportedTabs.size > 200) {
+            const oldest = reportedTabs.keys().next().value
+            if (oldest !== undefined) reportedTabs.delete(oldest)
+          }
+          const payload = globalThis.DaoWebRequest?.collect(tabId, message.payload) || message.payload
+          return forwardReport(payload)
+        }
         return forwardReport(message.payload)
+      }
       case 'override':
         return forwardOverride(String(message.domain || ''), String(message.mode || ''))
       case 'state':
@@ -305,27 +326,89 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true
 })
 
+try {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    reportedTabs.delete(tabId)
+    const fallbackTimer = fallbackTimers.get(tabId)
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer)
+      fallbackTimers.delete(tabId)
+    }
+  })
+} catch {}
+
+// 新导航开始时丢弃上一页的失败记录与上报去重标记
+chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+  if (details.frameId !== 0) return
+  reportedTabs.delete(details.tabId)
+  const fallbackTimer = fallbackTimers.get(details.tabId)
+  if (fallbackTimer) {
+    clearTimeout(fallbackTimer)
+    fallbackTimers.delete(details.tabId)
+  }
+})
+
 // 记录主文档加载失败的域名：即使页面停在错误页，扩展菜单仍可用它切换代理
 chrome.webNavigation.onErrorOccurred.addListener((details) => {
   if (details.frameId !== 0) return
   // 用户主动停止/导航被新页面取代时会报 ERR_ABORTED，不是真正的加载失败
   if (/ERR_ABORTED/.test(details.error || '')) return
+  let url
   try {
-    const url = new URL(details.url)
+    url = new URL(details.url)
     if (!/^https?:$/.test(url.protocol)) return
-    errorStore.set({
-      [`failed:${details.tabId}`]: {
-        host: url.hostname,
-        url: details.url,
-        error: details.error || '',
-        at: Date.now(),
-      },
-    })
-  } catch {}
+  } catch {
+    return
+  }
+  errorStore.set({
+    [`failed:${details.tabId}`]: {
+      host: url.hostname,
+      url: details.url,
+      error: details.error || '',
+      at: Date.now(),
+    },
+  })
+  // content script 在错误页不会运行，这里单独把主文档失败上报给插件
+  const expectedNavStartAt = globalThis.DaoWebRequest?.navStartAt(details.tabId) || 0
+  setTimeout(() => {
+    const payload = globalThis.DaoWebRequest?.buildReport(
+      details.tabId,
+      details.url,
+      details.error || '',
+      true,
+      expectedNavStartAt,
+    )
+    if (payload) {
+      reportedTabs.set(details.tabId, Date.now())
+      forwardReport(payload)
+    }
+  }, 500)
 })
 
 // 成功提交任意顶层导航后清除失败记录；失败页本身不会触发 onCommitted
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0) return
   errorStore.remove(`failed:${details.tabId}`)
+})
+
+// content script 未上报（被 CSP/权限阻止、极慢页面）时，用 webRequest 的聚合补一份最小报告
+chrome.webNavigation.onCompleted.addListener((details) => {
+  if (details.frameId !== 0) return
+  const tabId = details.tabId
+  const expectedNavStartAt = globalThis.DaoWebRequest?.navStartAt(tabId) || 0
+  const previous = fallbackTimers.get(tabId)
+  if (previous) clearTimeout(previous)
+  const timer = setTimeout(() => {
+    fallbackTimers.delete(tabId)
+    if (reportedTabs.has(tabId)) return
+    const payload = globalThis.DaoWebRequest?.buildReport(
+      tabId,
+      details.url,
+      '',
+      false,
+      expectedNavStartAt,
+    )
+    if (payload) forwardReport(payload)
+  }, 4000)
+  fallbackTimers.set(tabId, timer)
 })

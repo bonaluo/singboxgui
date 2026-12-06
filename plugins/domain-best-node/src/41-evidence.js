@@ -33,6 +33,29 @@
       }
       return { failureClass: 'status_mismatch', confidence: 'medium', source: 'health_probe', status: st, reason: 'health_status_mismatch' }
     }
+    if (source === 'real_path_probe') {
+      if (st === 200 || st === 206) {
+        return { failureClass: 'ok', confidence: 'high', source, status: st, reason: sampleOk ? 'real_path_ok_sample' : 'real_path_ok' }
+      }
+      if (st === 400 || st === 404 || st === 405 || st === 410 || st === 501) {
+        return { failureClass: 'probe_path_invalid', confidence: 'low', source, status: st, reason: 'real_path_invalid' }
+      }
+      if (st === 403 || st === 451 || st === 401) {
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_auth_or_block' }
+      }
+      if (st === 407) {
+        return { failureClass: 'local_error', confidence: 'high', source, status: st, reason: 'local_error' }
+      }
+      if (st === 429 || st >= 500) {
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_server_issue' }
+      }
+      if (st >= 300 && st < 400) {
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_redirect' }
+      }
+    }
+    if (st === 400) {
+      return { failureClass: 'probe_path_invalid', confidence: 'low', source, status: st, reason: 'probe_path_invalid' }
+    }
     if (st === 200 || st === 206) {
       return {
         failureClass: 'ok',
@@ -149,9 +172,75 @@
   /** 受控对照：同轮同 host 有节点 2xx 时，其他节点的根路径 403 才升级为 blocked/中 */
   const upgradeControlledBlock = (ev, hasOkNode) => {
     if (!hasOkNode || !ev) return ev
+    if (ev.source !== 'root_probe') return ev
     if (ev.class !== 'ambiguous') return ev
     if (ev.status !== 403 && ev.status !== 451) return ev
     return makeEvidence('blocked', 'medium', ev.source, ev.status, 'controlled_block', ev.at)
+  }
+
+  /**
+   * 资源域真实状态共识：只接受域名级结论，单条 4xx/5xx 永不写证据。
+   * quality:
+   *   pinned - 该 host 已映射到 route.chain，且请求发生在 mapping 生效之后
+   *   single - 未钉住、只有 1 条请求；只允许 2xx 形成弱证据
+   */
+  const deriveResourceConsensus = (http, quality, now = Date.now()) => {
+    const statuses = http?.statuses && typeof http.statuses === 'object' ? http.statuses : {}
+    const count = (predicate) => {
+      let total = 0
+      for (const [rawStatus, rawCount] of Object.entries(statuses)) {
+        const status = Number(rawStatus) || 0
+        const value = Number(rawCount) || 0
+        if (status && value > 0 && predicate(status)) total += value
+      }
+      return total
+    }
+    const ok = count((status) => (status >= 200 && status < 300) || status === 304)
+    const blocked = count((status) => status === 403 || status === 451)
+    const pathInvalid = count(
+      (status) => status === 400 || status === 404 || status === 405 || status === 410 || status === 501,
+    )
+    const server = count((status) => status === 429 || status >= 500)
+    const network = Number(http?.failedNetwork) || 0
+    const known = ok + blocked + pathInvalid + server
+    const requests = Number(http?.requests) || 0
+    const cached = Number(http?.cached) || 0
+    const uncached = Math.max(0, requests - cached)
+    if (!known && !network) return null
+
+    if (quality === 'pinned') {
+      if (ok >= 2 && blocked === 0 && pathInvalid === 0 && server === 0 && network === 0) {
+        return makeEvidence('ok', 'high', 'extension_real', 200, 'real_resource_ok', now)
+      }
+      if (ok === 1 && known === 1 && network === 0) {
+        return makeEvidence('ok', 'medium', 'extension_real', 200, 'real_resource_ok_single', now)
+      }
+      if (blocked >= 2 && blocked === known && ok === 0) {
+        return makeEvidence('blocked', 'high', 'extension_real', 403, 'real_resource_blocked', now)
+      }
+      if (blocked > 0 && ok > 0) return null
+      if (pathInvalid >= 2 && ok === 0) return null
+      if (network >= 2 && known === 0 && uncached >= network) {
+        return makeEvidence('network_error', 'medium', 'extension_real', 0, 'real_resource_network', now)
+      }
+      return null
+    }
+
+    if (quality === 'single') {
+      if (requests === 1 && ok === 1 && known === 1 && network === 0) {
+        return makeEvidence('ok', 'medium', 'extension_real', 200, 'real_resource_ok_single', now)
+      }
+      return null
+    }
+    return null
+  }
+
+  const mergeEvidenceMaps = (a, b) => {
+    const out = {}
+    for (const node of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
+      out[node] = mergeEvidence(a?.[node], b?.[node])
+    }
+    return out
   }
 
   const pruneEvidence = (map, candidates, now = Date.now()) => {

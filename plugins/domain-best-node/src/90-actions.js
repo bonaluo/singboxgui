@@ -179,13 +179,15 @@
           const ev = entry.nodeAvailability?.[node]
           if (!node || !ev || ev.class !== 'ok' || Number(ev.expiresAt) <= now) return null
           const delay = Number(typeof item === 'string' ? 0 : item.delay)
+          const realDelay = Number(entry.realTtfb?.[node]?.p50Ms) || 0
           const speedKbps = Number(typeof item === 'string' ? 0 : item.speedKbps)
+          const effectiveDelay = Number.isFinite(delay) && delay > 0 ? delay : realDelay
           return {
             node,
             availabilityOk: true,
             sampleOk: !!(typeof item === 'object' && item.sampleOk),
-            latencyOk: Number.isFinite(delay) && delay > 0,
-            delay: Number.isFinite(delay) && delay > 0 ? delay : null,
+            latencyOk: Number.isFinite(effectiveDelay) && effectiveDelay > 0,
+            delay: Number.isFinite(effectiveDelay) && effectiveDelay > 0 ? effectiveDelay : null,
             speedKbps: Number.isFinite(speedKbps) ? speedKbps : 0,
             failureClass: 'ok',
             confidence: ev.confidence,
@@ -214,7 +216,12 @@
         .filter(Boolean)
     }
     if (!rows.length) return null
-    const result = chooseBest(metric, rows, entry.chosen)
+    const settings = readConfig()
+    const ranked = rankRows(metric, rows, {
+      realTtfb: entry.realTtfb,
+      experienceWeight: settings.experienceWeight,
+    })
+    const result = chooseBest(metric, ranked, entry.chosen)
     if (!result.best) return null
     if (runtime.slots[result.best.node] === undefined) return null
     return result.best
@@ -286,7 +293,11 @@
         entry.metric = metric
         entry.chosen = best.node
         entry.verification = verification
-        entry.score = Number.isFinite(best.score) ? best.score : null
+        entry.score = Number.isFinite(best.rankScore)
+          ? best.rankScore
+          : Number.isFinite(best.score)
+            ? best.score
+            : null
         entry.status = 'active'
         entry.expiresAt = Math.min(
           entry.expiresAt || Date.now() + settings.ttlMs,

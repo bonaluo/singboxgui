@@ -17,6 +17,8 @@
     experience: {},
     // 浏览器菜单手动覆盖：domain -> 'direct' | 'proxy'（auto = 不存在）
     overrides: {},
+    // 资源域纳管预算：{ hourStart, onboarded }
+    resourceBudget: { hourStart: 0, onboarded: 0 },
     // 可用性证据/迁移版本
     statsVersion: 0,
   })
@@ -80,6 +82,8 @@
 
     queue: [],
     pumpRunning: false,
+    // 资源域探测启动时间戳（最近 60 秒），用于每分钟令牌桶
+    resourceProbeTimes: [],
     inflight: new Set(),
     cancelIds: new Set(),
     stopRequested: false,

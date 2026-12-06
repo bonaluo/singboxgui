@@ -14,6 +14,15 @@
     lines.push(`- 最优类型：${DAO_METRIC_TEXT[entry.metric] || entry.metric}`)
     lines.push(`- 测试地址：\`${entry.testUrl || '-'}\``)
     lines.push(
+      `- 来源：${entry.origin === 'resource' ? '资源域' : entry.origin === 'main' ? '主文档' : '未标注'} · 探测方式：${
+        entry.testUrlKind === 'real'
+          ? '真实资源路径'
+          : entry.testUrlKind === 'missing'
+            ? '缺少真实资源 URL'
+            : '根路径'
+      }`,
+    )
+    lines.push(
       `- 缓存：${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '-'} → ${entry.expiresAt ? new Date(entry.expiresAt).toLocaleString() : '-'}`,
     )
     lines.push(
@@ -63,9 +72,15 @@
       )
     } else {
       lines.push(
-        `- 可用性：ok ${availability.ok || 0} · blocked ${availability.blocked || 0} · ambiguous ${availability.ambiguous || 0} · auth ${availability.auth_required || 0} · 404 ${availability.not_found || 0} · 5xx ${availability.server_error || 0} · 网络 ${availability.network_error || 0} · 未知 ${availability.unknown || 0}`,
+        `- 可用性：ok ${availability.ok || 0} · blocked ${availability.blocked || 0} · ambiguous ${availability.ambiguous || 0} · auth ${availability.auth_required || 0} · 404 ${availability.not_found || 0} · 路径无效 ${availability.probe_path_invalid || 0} · 5xx ${availability.server_error || 0} · 网络 ${availability.network_error || 0} · 未知 ${availability.unknown || 0}`,
       )
       lines.push(`- 可行节点（${entry.feasible?.length || 0}）：${(entry.feasible || []).slice(0, 60).map((item) => (typeof item === 'string' ? item : item?.node)).filter(Boolean).join('、') || '-'}`)
+    }
+    const realTtfb = entry.realTtfb?.[entry.chosen]
+    if (realTtfb) {
+      lines.push(
+        `- 真实 TTFB：${realTtfb.p50Ms}ms（${realTtfb.n || 1} 次，${realTtfb.host || '-'}）`,
+      )
     }
     if (entry.score !== null && entry.score !== undefined) lines.push(`- 评分：${Number(entry.score).toFixed(2)}`)
     if (entry.reason) lines.push(`- 备注：${entry.reason}`)

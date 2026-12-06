@@ -45,7 +45,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.4.4'
+const DAO_PLUGIN_VERSION = 'v2.5.0'
 const DAO_STATS_VERSION = 2
 // 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
 const DAO_DIRECT_OUTBOUND = 'direct'
@@ -84,6 +84,13 @@ const DAO_NOT_FOUND_TTL_MS = 10 * 60 * 1000
 const DAO_SERVER_ERROR_TTL_MS = 5 * 60 * 1000
 const DAO_NETWORK_TTL_MS = 5 * 60 * 1000
 const DAO_UNKNOWN_TTL_MS = 5 * 60 * 1000
+// 扩展真实证据：页面每次加载都会刷新；ok 用较短 TTL，blocked 保留更久
+const DAO_EXTENSION_OK_TTL_MS = 15 * 60 * 1000
+const DAO_EXTENSION_BLOCKED_TTL_MS = 30 * 60 * 1000
+const DAO_EXTENSION_NETWORK_TTL_MS = 10 * 60 * 1000
+const DAO_PATH_INVALID_TTL_MS = 5 * 60 * 1000
+const DAO_REAL_TTFB_FRESH_MS = 30 * 60 * 1000
+const DAO_REAL_TTFB_MAX_AGE_MS = 24 * 60 * 60 * 1000
 const DAO_HEALTH_TTL_MS = 10 * 60 * 1000
 const DAO_HEALTH_RETRY_MS = 60 * 1000
 const DAO_GLOBAL_OPEN_MS = 10 * 60 * 1000
@@ -111,14 +118,17 @@ const DAO_SOURCE_RANK = {
   health_probe: 0,
   delay_probe: 1,
   root_probe: 2,
-  quality_probe: 3,
-  extension_real: 4,
+  real_path_probe: 3,
+  quality_probe: 4,
+  extension_real: 5,
 }
 const DAO_EMPTY_REASON_TEXT = {
   'no-candidates': '没有候选节点',
   'all-blocked': '所有候选都被该站点拒绝（403/451）',
   'root-probe-ambiguous': '根路径探测 403/401，无法判定节点是否可用',
   'root-path-not-found': '根路径探测 404，探测路径无效',
+  'real-path-ambiguous': '真实路径探测 403/401，无法判定节点是否可用',
+  'probe-path-invalid': '探测路径无效（400/404），未判定节点不可用',
   'site-error': '站点返回 5xx',
   'rate-limited': '站点限流（429）',
   'all-network-error': '所有候选网络不可达',
@@ -190,6 +200,8 @@ export default (Plugin) => {
     experience: {},
     // 浏览器菜单手动覆盖：domain -> 'direct' | 'proxy'（auto = 不存在）
     overrides: {},
+    // 资源域纳管预算：{ hourStart, onboarded }
+    resourceBudget: { hourStart: 0, onboarded: 0 },
     // 可用性证据/迁移版本
     statsVersion: 0,
   })
@@ -253,6 +265,8 @@ export default (Plugin) => {
 
     queue: [],
     pumpRunning: false,
+    // 资源域探测启动时间戳（最近 60 秒），用于每分钟令牌桶
+    resourceProbeTimes: [],
     inflight: new Set(),
     cancelIds: new Set(),
     stopRequested: false,
@@ -310,6 +324,23 @@ export default (Plugin) => {
       experiencePort: toNumber(Plugin.ExperiencePort, DAO_EXPERIENCE_DEFAULT_PORT, 1024, 65535),
       experienceSlowMs: toNumber(Plugin.ExperienceSlowMs, 800, 100, 15000),
       experienceBlockMs: toNumber(Plugin.ExperienceBlockMinutes, 360, 1, 10080) * 60 * 1000,
+      // 真实体验证据与真实资源复测
+      experienceRealEvidence: !(
+        Plugin.ExperienceRealEvidence === false || Plugin.ExperienceRealEvidence === 'false'
+      ),
+      experienceWeight: toNumber(Plugin.ExperienceWeight, 25, 0, 60) / 100,
+      realPathProbe: !(Plugin.RealPathProbe === false || Plugin.RealPathProbe === 'false'),
+      resourceDomains: !(Plugin.ResourceDomains === false || Plugin.ResourceDomains === 'false'),
+      resourceDomainMax: toNumber(Plugin.ResourceDomainMax, 300, 0, 2000),
+      resourceOnboardPerReport: toNumber(Plugin.ResourceOnboardPerReport, 6, 0, 30),
+      resourceOnboardPerHour: toNumber(Plugin.ResourceOnboardPerHour, 40, 0, 500),
+      resourceProbePerMinute: toNumber(Plugin.ResourceProbePerMinute, 2, 1, 20),
+      resourceProbeCandidates: toNumber(Plugin.ResourceProbeCandidates, 12, 1, 200),
+      resourceProbeCooldownMs:
+        toNumber(Plugin.ResourceProbeCooldownMinutes, 360, 0, 10080) * 60 * 1000,
+      resourceQualityProbe:
+        Plugin.ResourceQualityProbe === true || Plugin.ResourceQualityProbe === 'true',
+      probeUrlMaxAgeMs: toNumber(Plugin.ProbeUrlMaxAgeDays, 7, 1, 30) * 24 * 60 * 60 * 1000,
       // 可用性证据过期后，最多沿用上次选中节点多久（0 = 关闭临时映射）
       provisionalTtlMs: toNumber(Plugin.ProvisionalTTL, 1440, 0, 10080) * 60 * 1000,
       // 未算出结果时是否先路由到规则目标闭包里的 urltest 子组；旧安装缺省开启
@@ -399,6 +430,70 @@ export default (Plugin) => {
     const host = domain.includes(':') ? `[${domain}]` : domain
     const needPort = (scheme === 'https' && p !== 443) || (scheme === 'http' && p !== 80)
     return `${scheme}://${host}${needPort ? ':' + p : ''}/`
+  }
+
+  const PROBE_AUTH_PATH_RE =
+    /(^|\/)(login|signin|signup|logout|auth|oauth|session|token|signature)(\/|$)/i
+
+  /** 校验扩展上报的真实资源 URL，避免把 query/token 路径带进插件状态 */
+  const sanitizeProbeUrl = (raw, expectedHost, sampleType = '', sampleStatus = 0) => {
+    let url
+    try {
+      url = new URL(String(raw || ''))
+    } catch {
+      return ''
+    }
+    if (!/^https?:$/.test(url.protocol)) return ''
+    if (url.username || url.password) return ''
+    if (normalizeHost(url.hostname) !== normalizeHost(expectedHost)) return ''
+    if (url.search || url.hash) return ''
+    const path = url.pathname
+    if (!path.startsWith('/') || path === '/') return ''
+    if (path.length > 512) return ''
+    let decodedPath = path
+    try {
+      decodedPath = decodeURIComponent(path)
+    } catch {}
+    const segments = decodedPath.split('/').filter(Boolean)
+    if (segments.some((segment) => segment === '.' || segment === '..')) return ''
+    if (PROBE_AUTH_PATH_RE.test(decodedPath)) return ''
+    const staticType = ['img', 'image', 'script', 'link', 'stylesheet', 'css', 'font'].includes(
+      String(sampleType || '').toLowerCase(),
+    )
+    const status = Number(sampleStatus) || 0
+    const observedOk = (status >= 200 && status < 300) || status === 304
+    if (!(staticType && observedOk)) {
+      const tokenLike = segments.some(
+        (segment) =>
+          /^[A-Za-z0-9_-]{24,}$/.test(segment) && /[0-9]/.test(segment) && /[A-Za-z]/.test(segment),
+      )
+      if (tokenLike) return ''
+    }
+    return `${url.origin}${path}`
+  }
+
+  const probeUrlFresh = (entry, settings, now = Date.now()) => {
+    if (!settings?.realPathProbe) return ''
+    if (!entry?.probeUrl) return ''
+    if (now - (Number(entry.probeUrlAt) || 0) > settings.probeUrlMaxAgeMs) return ''
+    if (Number(entry.probeUrlFailStreak) >= 2) return ''
+    return entry.probeUrl
+  }
+
+  /**
+   * 资源域只用真实资源路径；主文档根路径优先，根路径无效时第二轮再用真实路径。
+   */
+  const resolveTestUrl = (domain, entry, settings, round = 1) => {
+    const root = buildTestUrl(domain, entry?.scope?.port)
+    const probe = probeUrlFresh(entry, settings)
+    if (entry?.origin === 'resource') {
+      return probe ? { url: probe, kind: 'real' } : { url: '', kind: 'missing' }
+    }
+    if (round === 2 && probe) return { url: probe, kind: 'real' }
+    if (Number(entry?.rootPathInvalidUntil) > Date.now() && probe) {
+      return { url: probe, kind: 'real' }
+    }
+    return { url: root, kind: 'root' }
   }
 
   const getProxies = () => Plugins.useKernelApiStore().proxies || {}
@@ -715,6 +810,7 @@ export default (Plugin) => {
         archived: state.archived,
         nodeHealth: state.nodeHealth,
         nodeStats: state.nodeStats,
+        resourceBudget: state.resourceBudget,
       }
       let text = JSON.stringify(payload)
       if (text.length > DAO_MAX_STATE_BYTES) {
@@ -801,6 +897,14 @@ export default (Plugin) => {
       scopeInvalid: !!raw.scopeInvalid,
       groupId: raw.groupId || null,
       groupLocked: !!raw.groupLocked,
+      origin: raw.origin === 'main' || raw.origin === 'resource' ? raw.origin : '',
+      probeUrl: raw.probeUrl || '',
+      probeUrlAt: Number(raw.probeUrlAt) || 0,
+      probeUrlStatus: Number(raw.probeUrlStatus) || 0,
+      probeUrlFailStreak: Number(raw.probeUrlFailStreak) || 0,
+      probeUrlInvalidAt: Number(raw.probeUrlInvalidAt) || 0,
+      rootPathInvalidUntil: Number(raw.rootPathInvalidUntil) || 0,
+      realTtfb: raw.realTtfb && typeof raw.realTtfb === 'object' ? raw.realTtfb : {},
     }
     // v1 的「最近出站组」语义已废弃，迁移后统一按规则目标出站重新计算
     entry.scope.candidateGroup = entry.scope.outbound || entry.scope.candidateGroup || ''
@@ -812,7 +916,18 @@ export default (Plugin) => {
     return entry
   }
 
-  const ttlForEvidence = (failureClass, confidence) => {
+  const ttlForEvidence = (failureClass, confidence, source = 'root_probe') => {
+    if (source === 'extension_real') {
+      if (failureClass === 'ok') return DAO_EXTENSION_OK_TTL_MS
+      if (failureClass === 'blocked') return DAO_EXTENSION_BLOCKED_TTL_MS
+      if (failureClass === 'network_error') return DAO_EXTENSION_NETWORK_TTL_MS
+      return DAO_AMBIGUOUS_TTL_MS
+    }
+    if (source === 'real_path_probe') {
+      if (failureClass === 'ok') return DAO_AVAILABILITY_TTL_MS
+      if (failureClass === 'probe_path_invalid') return DAO_PATH_INVALID_TTL_MS
+      return DAO_AMBIGUOUS_TTL_MS
+    }
     if (failureClass === 'ok') return DAO_AVAILABILITY_TTL_MS
     if (failureClass === 'blocked') {
       return confidence === 'high' ? DAO_BLOCKED_HIGH_TTL_MS : DAO_BLOCKED_MEDIUM_TTL_MS
@@ -821,6 +936,7 @@ export default (Plugin) => {
     if (failureClass === 'not_found') return DAO_NOT_FOUND_TTL_MS
     if (failureClass === 'server_error') return DAO_SERVER_ERROR_TTL_MS
     if (failureClass === 'network_error') return DAO_NETWORK_TTL_MS
+    if (failureClass === 'probe_path_invalid') return DAO_PATH_INVALID_TTL_MS
     return DAO_UNKNOWN_TTL_MS
   }
 
@@ -831,7 +947,7 @@ export default (Plugin) => {
     status: Number(status) || 0,
     reason: String(reason || ''),
     at,
-    expiresAt: at + ttlForEvidence(failureClass, confidence),
+    expiresAt: at + ttlForEvidence(failureClass, confidence, source),
   })
 
   const legacyEvidenceFromRow = (row, entry, now) => {
@@ -1031,6 +1147,20 @@ export default (Plugin) => {
         entry.provisionalAt = Number(entry.provisionalAt) || 0
         entry.fallbackTag = entry.fallbackTag || ''
         entry.scopeInvalid = !!entry.scopeInvalid
+        entry.origin = entry.origin === 'main' || entry.origin === 'resource' ? entry.origin : ''
+        entry.probeUrl = entry.probeUrl || ''
+        entry.probeUrlAt = Number(entry.probeUrlAt) || 0
+        entry.probeUrlStatus = Number(entry.probeUrlStatus) || 0
+        entry.probeUrlFailStreak = Number(entry.probeUrlFailStreak) || 0
+        entry.probeUrlInvalidAt = Number(entry.probeUrlInvalidAt) || 0
+        entry.rootPathInvalidUntil = Number(entry.rootPathInvalidUntil) || 0
+        const realTtfb = entry.realTtfb && typeof entry.realTtfb === 'object' ? entry.realTtfb : {}
+        for (const [node, sample] of Object.entries(realTtfb)) {
+          if (!sample || Date.now() - (Number(sample.lastAt) || 0) > DAO_REAL_TTFB_MAX_AGE_MS) {
+            delete realTtfb[node]
+          }
+        }
+        entry.realTtfb = realTtfb
         if (Array.isArray(entry.results) && entry.results.length > DAO_MAX_RESULTS) {
           entry.results = entry.results.slice(0, DAO_MAX_RESULTS)
         }
@@ -1061,6 +1191,11 @@ export default (Plugin) => {
       experience[domain] = item
     }
     state.experience = experience
+    const rawBudget = raw.resourceBudget && typeof raw.resourceBudget === 'object' ? raw.resourceBudget : null
+    state.resourceBudget = {
+      hourStart: Number(rawBudget?.hourStart) || 0,
+      onboarded: Number(rawBudget?.onboarded) || 0,
+    }
     state.overrides = {}
     const rawOverrides = raw.overrides && typeof raw.overrides === 'object' ? raw.overrides : {}
     for (const [domain, mode] of Object.entries(rawOverrides)) {
@@ -1308,7 +1443,10 @@ export default (Plugin) => {
         touched.add(Number(key))
       }
     }
-    if (!runtime.directDomains.includes(domain)) runtime.directDomains.push(domain)
+    const already = runtime.directDomains.includes(domain)
+    if (!already) runtime.directDomains.push(domain)
+    const entry = state.domains[domain]
+    if (entry && !already) entry.appliedAt = Date.now()
     if (touched.size) scheduleRuleSetWrite([...touched])
     scheduleDirectWrite()
     return true
@@ -1490,16 +1628,20 @@ export default (Plugin) => {
     if (slot === undefined) return false
     clearFallbackFor(domain)
     const touched = new Set()
+    let already = false
     for (const key of Object.keys(runtime.slotDomains)) {
       const list = runtime.slotDomains[key]
       const index = list.indexOf(domain)
       if (index !== -1) {
+        if (Number(key) === slot) already = true
         list.splice(index, 1)
         touched.add(Number(key))
       }
     }
     if (!Array.isArray(runtime.slotDomains[slot])) runtime.slotDomains[slot] = []
     runtime.slotDomains[slot].push(domain)
+    const entry = state.domains[domain]
+    if (entry && !already) entry.appliedAt = Date.now()
     touched.add(slot)
     scheduleRuleSetWrite([...touched])
     return true
@@ -1917,6 +2059,29 @@ export default (Plugin) => {
       }
       return { failureClass: 'status_mismatch', confidence: 'medium', source: 'health_probe', status: st, reason: 'health_status_mismatch' }
     }
+    if (source === 'real_path_probe') {
+      if (st === 200 || st === 206) {
+        return { failureClass: 'ok', confidence: 'high', source, status: st, reason: sampleOk ? 'real_path_ok_sample' : 'real_path_ok' }
+      }
+      if (st === 400 || st === 404 || st === 405 || st === 410 || st === 501) {
+        return { failureClass: 'probe_path_invalid', confidence: 'low', source, status: st, reason: 'real_path_invalid' }
+      }
+      if (st === 403 || st === 451 || st === 401) {
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_auth_or_block' }
+      }
+      if (st === 407) {
+        return { failureClass: 'local_error', confidence: 'high', source, status: st, reason: 'local_error' }
+      }
+      if (st === 429 || st >= 500) {
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_server_issue' }
+      }
+      if (st >= 300 && st < 400) {
+        return { failureClass: 'ambiguous', confidence: 'low', source, status: st, reason: 'real_path_redirect' }
+      }
+    }
+    if (st === 400) {
+      return { failureClass: 'probe_path_invalid', confidence: 'low', source, status: st, reason: 'probe_path_invalid' }
+    }
     if (st === 200 || st === 206) {
       return {
         failureClass: 'ok',
@@ -2033,9 +2198,75 @@ export default (Plugin) => {
   /** 受控对照：同轮同 host 有节点 2xx 时，其他节点的根路径 403 才升级为 blocked/中 */
   const upgradeControlledBlock = (ev, hasOkNode) => {
     if (!hasOkNode || !ev) return ev
+    if (ev.source !== 'root_probe') return ev
     if (ev.class !== 'ambiguous') return ev
     if (ev.status !== 403 && ev.status !== 451) return ev
     return makeEvidence('blocked', 'medium', ev.source, ev.status, 'controlled_block', ev.at)
+  }
+
+  /**
+   * 资源域真实状态共识：只接受域名级结论，单条 4xx/5xx 永不写证据。
+   * quality:
+   *   pinned - 该 host 已映射到 route.chain，且请求发生在 mapping 生效之后
+   *   single - 未钉住、只有 1 条请求；只允许 2xx 形成弱证据
+   */
+  const deriveResourceConsensus = (http, quality, now = Date.now()) => {
+    const statuses = http?.statuses && typeof http.statuses === 'object' ? http.statuses : {}
+    const count = (predicate) => {
+      let total = 0
+      for (const [rawStatus, rawCount] of Object.entries(statuses)) {
+        const status = Number(rawStatus) || 0
+        const value = Number(rawCount) || 0
+        if (status && value > 0 && predicate(status)) total += value
+      }
+      return total
+    }
+    const ok = count((status) => (status >= 200 && status < 300) || status === 304)
+    const blocked = count((status) => status === 403 || status === 451)
+    const pathInvalid = count(
+      (status) => status === 400 || status === 404 || status === 405 || status === 410 || status === 501,
+    )
+    const server = count((status) => status === 429 || status >= 500)
+    const network = Number(http?.failedNetwork) || 0
+    const known = ok + blocked + pathInvalid + server
+    const requests = Number(http?.requests) || 0
+    const cached = Number(http?.cached) || 0
+    const uncached = Math.max(0, requests - cached)
+    if (!known && !network) return null
+
+    if (quality === 'pinned') {
+      if (ok >= 2 && blocked === 0 && pathInvalid === 0 && server === 0 && network === 0) {
+        return makeEvidence('ok', 'high', 'extension_real', 200, 'real_resource_ok', now)
+      }
+      if (ok === 1 && known === 1 && network === 0) {
+        return makeEvidence('ok', 'medium', 'extension_real', 200, 'real_resource_ok_single', now)
+      }
+      if (blocked >= 2 && blocked === known && ok === 0) {
+        return makeEvidence('blocked', 'high', 'extension_real', 403, 'real_resource_blocked', now)
+      }
+      if (blocked > 0 && ok > 0) return null
+      if (pathInvalid >= 2 && ok === 0) return null
+      if (network >= 2 && known === 0 && uncached >= network) {
+        return makeEvidence('network_error', 'medium', 'extension_real', 0, 'real_resource_network', now)
+      }
+      return null
+    }
+
+    if (quality === 'single') {
+      if (requests === 1 && ok === 1 && known === 1 && network === 0) {
+        return makeEvidence('ok', 'medium', 'extension_real', 200, 'real_resource_ok_single', now)
+      }
+      return null
+    }
+    return null
+  }
+
+  const mergeEvidenceMaps = (a, b) => {
+    const out = {}
+    for (const node of new Set([...Object.keys(a || {}), ...Object.keys(b || {})])) {
+      out[node] = mergeEvidence(a?.[node], b?.[node])
+    }
+    return out
   }
 
   const pruneEvidence = (map, candidates, now = Date.now()) => {
@@ -2143,7 +2374,13 @@ export default (Plugin) => {
   }
 
   /** 全候选廉价状态探测：任何指标都先执行，避免只测延迟前 N 导致后面的 200 永远进不了可行集 */
-  const runAvailabilityProbe = async (candidates, testUrl, settings, evidence) => {
+  const runAvailabilityProbe = async (
+    candidates,
+    testUrl,
+    settings,
+    evidence,
+    source = 'root_probe',
+  ) => {
     const rows = new Array(candidates.length)
     await Plugins.asyncPool(
       Math.min(8, Math.max(1, settings.latencyConcurrency)),
@@ -2189,7 +2426,7 @@ export default (Plugin) => {
           }
         }
         const classified = classifyResult({
-          source: 'root_probe',
+          source,
           status: result.status,
           error: result.error,
           cancelled: result.cancelled,
@@ -2210,7 +2447,7 @@ export default (Plugin) => {
       let ev = makeEvidence(
         row.failureClass,
         row.confidence,
-        row.source,
+        source,
         row.status,
         row.reason,
         row.at,
@@ -2270,7 +2507,10 @@ export default (Plugin) => {
   /** 带滞回的选优：挑战者必须有明显优势才替换当前节点 */
   const chooseBest = (metric, rows, incumbent) => {
     const scored = rows
-      .map((row) => ({ row, score: scoreOf(metric, row) }))
+      .map((row) => ({
+        row,
+        score: Number.isFinite(row.rankScore) ? row.rankScore : scoreOf(metric, row),
+      }))
       .filter((item) => Number.isFinite(item.score))
       .sort((a, b) => b.score - a.score)
     if (!scored.length) return { best: null, kept: false }
@@ -2281,12 +2521,17 @@ export default (Plugin) => {
     if (current === top) return { best: top.row, kept: false }
 
     if (metric === 'Latency') {
-      const gain = Number(current.row.delay) - Number(top.row.delay)
-      const ratio = gain / Math.max(1, Number(current.row.delay))
+      const currentDelay = Number(current.row.effectiveDelay ?? current.row.delay)
+      const topDelay = Number(top.row.effectiveDelay ?? top.row.delay)
+      const gain = currentDelay - topDelay
+      const ratio = gain / Math.max(1, currentDelay)
       if (gain >= 10 && ratio >= 0.15) return { best: top.row, kept: false }
       return { best: current.row, kept: true }
     }
     if (top.score >= current.score * 1.2) return { best: top.row, kept: false }
+    if (Number.isFinite(top.row.rankScore) && top.score - current.score >= 8) {
+      return { best: top.row, kept: false }
+    }
     return { best: current.row, kept: true }
   }
 
@@ -2410,7 +2655,89 @@ export default (Plugin) => {
     return results
   }
 
-  const mergeRows = (probeRows, latencyRows, qualityMap, metric) => {
+  const realTtfbFor = (ctx, node) => {
+    const item = ctx?.realTtfb?.[node]
+    if (!item || typeof item !== 'object') return null
+    const ms = Number(item.p50Ms)
+    if (!Number.isFinite(ms) || ms <= 0) return null
+    if (Date.now() - (Number(item.lastAt) || 0) > DAO_REAL_TTFB_FRESH_MS) return null
+    return { ms: Math.max(1, ms), n: Math.max(1, Number(item.n) || 1) }
+  }
+
+  /**
+   * 在可行集内计算综合分：
+   * - baseScore 是原有指标分（延迟/下载质量/综合评分）
+   * - 真实 TTFB 作为独立评分项，按 experienceWeight 混入
+   * - 未观测节点用探测 TTFB 作为估计，不会因为“没被观测”被系统性扣分
+   */
+  const rankRows = (metric, rows, ctx = {}) => {
+    const experienceWeight = Math.max(0, Math.min(1, Number(ctx.experienceWeight) || 0))
+    const prepared = (rows || []).map((row) => {
+      const probe = Number(row.delay) > 0 ? Number(row.delay) : null
+      const realInfo = realTtfbFor(ctx, row.node)
+      let real = realInfo ? realInfo.ms : null
+      if (real !== null && probe !== null) {
+        real = Math.min(Math.max(real, probe * 0.5), probe * 2)
+      } else if (real !== null) {
+        // 只有真实样本、没有可比探测值时轻微惩罚，避免“被观测”本身成为优势
+        real = real * 1.1
+      }
+      const ttfb = real ?? probe ?? 2000
+      let base
+      if (metric === 'Latency') {
+        base = probe !== null ? probe : real !== null ? real : -Infinity
+      } else {
+        const speedKbps = Number(row.speedKbps) || 0
+        if (speedKbps <= 0) {
+          base = -Infinity
+        } else if (metric === 'Quality') {
+          base = speedKbps
+        } else {
+          base = speedKbps / (1 + (probe ?? real ?? 2000) / 200)
+        }
+      }
+      const sampleWeight = real !== null ? (realInfo.n >= 2 ? 1 : 0.5) : 0
+      return {
+        ...row,
+        realTtfbMs: real,
+        effectiveDelay: ttfb,
+        baseScore: base,
+        sampleWeight,
+      }
+    })
+    const baseValues = prepared.map((row) => row.baseScore).filter((value) => Number.isFinite(value))
+    const baseMax = baseValues.length ? Math.max(...baseValues) : 0
+    const delays = prepared.map((row) => row.effectiveDelay)
+    const delayMin = delays.length ? Math.min(...delays) : 0
+    const delayMax = delays.length ? Math.max(...delays) : 0
+    return prepared
+      .map((row) => {
+        if (!Number.isFinite(row.baseScore)) return { ...row, rankScore: -Infinity }
+        // 用相对最大值的比例而不是 min-max，避免 10% 的速度差被放大成 0/1 的绝对优势
+        const baseNorm =
+          metric === 'Latency'
+            ? delayMax > 0
+              ? Math.max(0, 1 - row.baseScore / delayMax)
+              : 0.5
+            : baseMax > 0
+              ? Math.max(0, row.baseScore / baseMax)
+              : 0.5
+        const ttfbNorm =
+          0.25 + 0.75 * (delayMax > delayMin ? (delayMax - row.effectiveDelay) / (delayMax - delayMin) : 0.5)
+        const weight = experienceWeight * row.sampleWeight
+        return {
+          ...row,
+          rankScore: 100 * ((1 - weight) * baseNorm + weight * ttfbNorm),
+        }
+      })
+      .sort((a, b) => {
+        const as = Number.isFinite(a.rankScore) ? a.rankScore : -Infinity
+        const bs = Number.isFinite(b.rankScore) ? b.rankScore : -Infinity
+        return bs - as
+      })
+  }
+
+  const mergeRows = (probeRows, latencyRows, qualityMap, metric, ctx = {}) => {
     const probeMap = new Map((probeRows || []).map((row) => [row.node, row]))
     const latencyMap = new Map((latencyRows || []).map((row) => [row.node, row]))
     const nodes = new Set([
@@ -2418,6 +2745,7 @@ export default (Plugin) => {
       ...latencyMap.keys(),
       ...(qualityMap ? qualityMap.keys() : []),
     ])
+    const evidence = ctx.evidence || {}
     const rows = [...nodes].map((node) => {
       const probe = probeMap.get(node)
       const latency = latencyMap.get(node)
@@ -2447,6 +2775,15 @@ export default (Plugin) => {
         error: quality?.error || probe?.error || latency?.error || '',
         at: Math.max(Number(probe?.at) || 0, Number(quality?.at) || 0, Number(latency?.at) || 0),
       }
+      // 新鲜 ok 证据优先于本轮探测失败：典型场景是根路径 404/400，但扩展真实资源成功
+      const ev = evidence[node]
+      if (evidenceFresh(ev) && ev.class === 'ok' && failureClass !== 'ok') {
+        merged.availabilityOk = true
+        merged.failureClass = 'ok'
+        merged.confidence = ev.confidence
+        merged.source = ev.source
+        merged.reason = 'probe_failed_evidence_keep'
+      }
       merged.score = scoreOf(metric, merged)
       return merged
     })
@@ -2456,32 +2793,52 @@ export default (Plugin) => {
       return bs - as
     })
   }
-
   // ---------------------------------------------------------------------------
   // 计算队列
   // ---------------------------------------------------------------------------
 
-  const computeFeasible = ({ rows, evidence, candidates, metric, incumbent, previous }) => {
+  const evidenceRankOf = (ev) => {
+    const source = Number(DAO_SOURCE_RANK[ev?.source]) || 0
+    const confidence = Number(DAO_CONFIDENCE_RANK[ev?.confidence]) || 0
+    return source * 10 + confidence
+  }
+
+  const computeFeasible = ({
+    rows,
+    evidence,
+    candidates,
+    probeCandidates,
+    metric,
+    incumbent,
+    previous,
+    realTtfb,
+    experienceWeight,
+    testUrlKind,
+  }) => {
     const now = Date.now()
-    const counts = countEvidence(evidence, candidates, now)
+    const countedCandidates =
+      Array.isArray(probeCandidates) && probeCandidates.length ? probeCandidates : candidates
+    const counts = countEvidence(evidence, countedCandidates, now)
+    const ctx = { evidence, realTtfb, experienceWeight }
     const feasibleTags = (candidates || []).filter(
       (node) => evidenceFresh(evidence?.[node], now) && evidence[node].class === 'ok',
     )
     const rowMap = new Map((rows || []).map((row) => [row.node, row]))
     const feasibleRows = feasibleTags.map((node) => {
       const row = rowMap.get(node)
-      if (row) return row
+      if (row) return { ...row }
       const ev = evidence[node]
+      const real = Number(realTtfb?.[node]?.p50Ms) || 0
       return {
         node,
-        latencyOk: false,
-        delay: null,
+        latencyOk: real > 0,
+        delay: real > 0 ? real : null,
         availabilityOk: true,
         sampleOk: false,
         downloadOk: false,
         bytes: 0,
         elapsedMs: 0,
-        ttfbMs: null,
+        ttfbMs: real > 0 ? real : null,
         speedKbps: 0,
         status: ev.status || 0,
         truncated: false,
@@ -2495,24 +2852,53 @@ export default (Plugin) => {
         score: -Infinity,
       }
     })
+    // 证据明确的 ok 节点不应因为本轮探测失败而没有延迟/评分
+    for (const row of feasibleRows) {
+      const ev = evidence[row.node]
+      if (!evidenceFresh(ev, now) || ev.class !== 'ok') continue
+      row.availabilityOk = true
+      row.failureClass = 'ok'
+      if (!(Number(row.delay) > 0)) {
+        const real = Number(realTtfb?.[row.node]?.p50Ms) || 0
+        if (real > 0) {
+          row.delay = real
+          row.latencyOk = true
+          row.ttfbMs = row.ttfbMs ?? real
+        }
+      }
+    }
 
     let best = null
     let kept = false
     let latencyFallback = false
-    const scored = feasibleRows.filter((row) => Number.isFinite(scoreOf(metric, row)))
+    const ranked = rankRows(metric, feasibleRows, ctx)
+    const scored = ranked.filter((row) => Number.isFinite(row.rankScore))
     if (scored.length) {
-      const result = chooseBest(metric, feasibleRows, incumbent)
+      const result = chooseBest(metric, ranked, incumbent)
       best = result.best
       kept = result.kept
     } else if (metric !== 'Latency' && feasibleRows.length) {
       // 可行节点里没有有效吞吐样本（例如根路径小于 64KB、动态页面无法计速）：
       // 只在已确认 ok 的节点内按延迟回退，避免把 no-valid-sample 变成永久不固定。
-      const fallback = chooseBest('Latency', feasibleRows, incumbent)
+      const latencyRanked = rankRows('Latency', feasibleRows, ctx)
+      const fallback = chooseBest('Latency', latencyRanked, incumbent)
       if (fallback.best) {
         best = fallback.best
         kept = fallback.kept
         latencyFallback = true
       }
+    } else if (feasibleRows.length) {
+      // Latency 模式连 TTFB/真实 TTFB 都没有：按证据来源与新鲜度选一个，避免永久 unavailable
+      best = [...feasibleRows].sort((a, b) => {
+        const ea = evidence[a.node]
+        const eb = evidence[b.node]
+        return (
+          evidenceRankOf(eb) - evidenceRankOf(ea) ||
+          Number(eb?.expiresAt) - Number(ea?.expiresAt) ||
+          Number(b.at) - Number(a.at)
+        )
+      })[0]
+      latencyFallback = !!best
     } else if (
       incumbent &&
       feasibleTags.includes(incumbent) &&
@@ -2520,7 +2906,7 @@ export default (Plugin) => {
       previous?.nodeAvailability?.[incumbent]?.class === 'ok' &&
       Number(previous.nodeAvailability[incumbent].expiresAt) > now
     ) {
-      // 本轮没有有效样本，但 incumbent 仍有新鲜 ok 证据：保持，不把不可评分节点硬塞进来
+      // 本轮没有有效样本，但 incumbent 仍有新鲜 ok 证据：保持
       const prevRow = (previous.results || []).find((row) => row.node === incumbent) || {}
       const prevEv = previous.nodeAvailability[incumbent]
       best = {
@@ -2549,28 +2935,63 @@ export default (Plugin) => {
       kept = true
     }
 
+    if (!best && feasibleRows.length) {
+      // 没有可评分的延迟/吞吐样本：按证据来源与新鲜度回退，避免永久 unavailable
+      best = [...feasibleRows].sort((a, b) => {
+        const ea = evidence[a.node]
+        const eb = evidence[b.node]
+        return (
+          evidenceRankOf(eb) - evidenceRankOf(ea) ||
+          Number(eb?.expiresAt) - Number(ea?.expiresAt) ||
+          Number(b.at) - Number(a.at)
+        )
+      })[0]
+      latencyFallback = !!best
+    }
+
     if (best && !feasibleTags.includes(best.node)) best = null
-    feasibleRows.sort((a, b) => {
-      const as = Number.isFinite(a.score) ? a.score : -Infinity
-      const bs = Number.isFinite(b.score) ? b.score : -Infinity
+    if (best && !best.carried) {
+      best.score = Number.isFinite(best.rankScore) ? best.rankScore : best.score
+      if (
+        Number.isFinite(best.effectiveDelay) &&
+        (Number(best.delay) > 0 || best.realTtfbMs != null)
+      ) {
+        best.delay = best.delay ?? Math.round(best.effectiveDelay)
+      }
+    }
+    const feasible = (ranked.length ? ranked : feasibleRows).slice().sort((a, b) => {
+      const as = Number.isFinite(a.rankScore)
+        ? a.rankScore
+        : Number.isFinite(a.score)
+          ? a.score
+          : -Infinity
+      const bs = Number.isFinite(b.rankScore)
+        ? b.rankScore
+        : Number.isFinite(b.score)
+          ? b.score
+          : -Infinity
       return bs - as
     })
 
     let emptyReason = ''
+    const countedLength = countedCandidates?.length || 0
     if (!best) {
       if (!candidates?.length) emptyReason = 'no-candidates'
       else if (!counts.ok) {
-        if (counts.blocked === candidates.length) emptyReason = 'all-blocked'
-        else if (counts.ambiguous === candidates.length) emptyReason = 'root-probe-ambiguous'
-        else if (counts.not_found === candidates.length) emptyReason = 'root-path-not-found'
-        else if (counts.network_error === candidates.length) emptyReason = 'all-network-error'
-        else if (counts.server_error === candidates.length) {
+        if (counts.blocked === countedLength) emptyReason = 'all-blocked'
+        else if (counts.ambiguous === countedLength) {
+          emptyReason = testUrlKind === 'real' ? 'real-path-ambiguous' : 'root-probe-ambiguous'
+        } else if (counts.probe_path_invalid === countedLength) {
+          emptyReason = 'probe-path-invalid'
+        } else if (counts.not_found === countedLength) emptyReason = 'root-path-not-found'
+        else if (counts.network_error === countedLength) emptyReason = 'all-network-error'
+        else if (counts.server_error === countedLength) {
           emptyReason = counts.rate_limited > 0 ? 'rate-limited' : 'site-error'
         } else emptyReason = 'insufficient-evidence'
       } else emptyReason = 'no-valid-sample'
     }
 
-    return { best, kept, feasible: feasibleRows, counts, emptyReason, latencyFallback }
+    return { best, kept, feasible, counts, emptyReason, latencyFallback }
   }
 
   const enqueue = (job) => {
@@ -2578,10 +2999,27 @@ export default (Plugin) => {
     if (runtime.disposed) return
     if (runtime.inflight.has(job.domain)) return
     if (runtime.queue.some((item) => item.domain === job.domain)) return
+    const entry = state.domains[job.domain]
+    if (job.priority === undefined) job.priority = entry?.origin === 'resource' ? 1 : 0
+    if (entry?.origin === 'resource') {
+      job.noFallback = true
+      job.resourceJob = true
+    }
+    if (
+      entry?.origin === 'resource' &&
+      entry.chosen &&
+      Number(entry.nextProbeAt) > Date.now() &&
+      !job.force
+    ) {
+      entry.refreshing = false
+      return
+    }
     // 入队即先行：pump 串行 + 质量测速串行，不能等 computeJob 真正开始才改路由
-    ensureFallbackFor(job.domain, job.scope)
+    if (!job.noFallback) ensureFallbackFor(job.domain, job.scope)
     job.queuedAt = Date.now()
-    runtime.queue.push(job)
+    const index = runtime.queue.findIndex((item) => (Number(item.priority) || 0) > job.priority)
+    if (index < 0) runtime.queue.push(job)
+    else runtime.queue.splice(index, 0, job)
     pump()
   }
 
@@ -2595,7 +3033,33 @@ export default (Plugin) => {
           if (!runtime.disposed) resetOrphanRefreshing()
           break
         }
-        const job = runtime.queue.shift()
+        // 低优先级资源任务等待过久时提升，避免被主文档饿死
+        const waitMs = 15 * 60 * 1000
+        for (const item of runtime.queue) {
+          if ((Number(item.priority) || 0) > 0 && Date.now() - (Number(item.queuedAt) || 0) > waitMs) {
+            // 提升到主文档之后，但仍保留 resourceJob 标记，限速不能绕过
+            item.priority = 0.5
+          }
+        }
+        runtime.queue.sort(
+          (a, b) => (Number(a.priority) || 0) - (Number(b.priority) || 0),
+        )
+        const job = runtime.queue[0]
+        if (job.resourceJob) {
+          const config = readConfig()
+          const cutoff = Date.now() - 60 * 1000
+          runtime.resourceProbeTimes = (runtime.resourceProbeTimes || []).filter(
+            (time) => time > cutoff,
+          )
+          if (runtime.resourceProbeTimes.length >= config.resourceProbePerMinute) {
+            await sleep(1000)
+            continue
+          }
+        }
+        runtime.queue.shift()
+        if (job.resourceJob) {
+          runtime.resourceProbeTimes.push(Date.now())
+        }
         runtime.inflight.add(job.domain)
         try {
           await computeJob(job)
@@ -2636,20 +3100,28 @@ export default (Plugin) => {
   const evictDomains = () => {
     const config = readConfig()
     const domains = Object.keys(state.domains)
-    if (domains.length <= config.maxDomains) return
     const removable = domains
       .filter((domain) => {
         const entry = state.domains[domain]
         return entry && entry.status !== 'pending' && !runtime.inflight.has(domain)
       })
-      .sort((a, b) => (state.domains[a]?.lastSeenAt || 0) - (state.domains[b]?.lastSeenAt || 0))
-    const removeCount = domains.length - config.maxDomains
+      .sort(
+        (a, b) =>
+          Number(state.domains[a]?.origin === 'resource' ? 0 : 1) -
+            Number(state.domains[b]?.origin === 'resource' ? 0 : 1) ||
+          (state.domains[a]?.lastSeenAt || 0) - (state.domains[b]?.lastSeenAt || 0),
+      )
+    const resourceDomains = domains.filter((domain) => state.domains[domain]?.origin === 'resource')
+    const resourceOverflow = Math.max(0, resourceDomains.length - config.resourceDomainMax)
+    const totalOverflow = Math.max(0, domains.length - config.maxDomains)
+    const removeCount = Math.max(resourceOverflow, totalOverflow)
+    if (removeCount <= 0) return
     for (const domain of removable.slice(0, removeCount)) {
       removeMapping(domain)
       clearFallbackFor(domain)
       delete state.domains[domain]
     }
-    if (removeCount > 0) log('info', `缓存域名超过上限，已清理 ${removeCount} 个最久未使用的域名`)
+    log('info', `缓存域名超过上限，已清理 ${Math.min(removeCount, removable.length)} 个最久未使用的域名`)
   }
 
   /** 无可行节点时指数退避重试：5 → 10 → 20 → 40 → 60 分钟，避免每 5 分钟全量重测。 */
@@ -2881,6 +3353,11 @@ export default (Plugin) => {
       blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
       unavailableReason: entry?.unavailableReason || '',
       reason: entry?.reason || '',
+      origin: entry?.origin || '',
+      testUrl: entry?.testUrl || '',
+      testUrlKind: entry?.testUrlKind || '',
+      probeUrl: entry?.probeUrl || '',
+      realTtfb: entry?.realTtfb || null,
       experience: exp,
       actualRoute: exp?.actualRoute || '',
       warning: directProbeWarning(entry),
@@ -2906,10 +3383,111 @@ export default (Plugin) => {
       blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
       unavailableReason: entry?.unavailableReason || '',
       reason: entry?.reason || '',
+      origin: entry?.origin || '',
+      testUrl: entry?.testUrl || '',
+      testUrlKind: entry?.testUrlKind || '',
+      probeUrl: entry?.probeUrl || '',
       experience: exp,
       actual: actualRouteFor(domain, liveRoutes),
       warning: directProbeWarning(entry),
     }
+  }
+
+  const REAL_ERROR_IGNORE_RE =
+    /ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|ERR_BLOCKED_BY_RESPONSE|ERR_CACHE_|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i
+
+  /** 只接受可归因、在当前候选闭包内、时间窗匹配的真实链路；否则只展示不写证据 */
+  const evidenceRouteFor = (host, liveRoutes, windowStart, windowEnd) => {
+    if (!runtime.coreRunning || !runtime.injected) return null
+    const route = actualRouteFor(host, liveRoutes)
+    if (!route || route.route !== 'proxy' || !route.chain) return null
+    if (route.source === 'experience') return null
+    const proxies = getProxies()
+    if (!isLeafProxy(proxies[route.chain]) || runtime.slots[route.chain] === undefined) return null
+    if (isInfoNode(route.chain) || isExcludedNode(route.chain)) return null
+    const entry = state.domains[host]
+    if (entry?.scope?.outbound) {
+      try {
+        const candidates = candidateTags(entry.scope.outbound, proxies)
+        if (candidates.length && !candidates.includes(route.chain)) return null
+      } catch {
+        return null
+      }
+    }
+    const at =
+      (route.live ? Date.parse(String(route.start || '')) : Number(route.at) || 0) ||
+      Number(route.at) ||
+      0
+    const start = Number(windowStart) || 0
+    const end = Number(windowEnd) || Date.now()
+    if (at > 0) {
+      // 复用的 HTTP/2 连接可能远早于页面加载，live 只要求连接在报告结束前已存在；
+      // recent/entry 是观测时间，限制在报告窗口前 10 分钟内，避免把很久以前的归因当成本次证据
+      if (route.live) {
+        if (at > end + 5000) return null
+      } else if (at < start - 10 * 60 * 1000 || at > end + 5000) {
+        return null
+      }
+    }
+    return route
+  }
+
+  const rememberRealTtfb = (entry, node, rawMs, host, url) => {
+    const ms = Number(rawMs)
+    if (!entry || !node || !Number.isFinite(ms) || ms <= 0) return
+    const value = Math.min(30000, Math.max(1, Math.round(ms)))
+    const prev = entry.realTtfb?.[node]
+    const p50Ms = prev && Number(prev.p50Ms) > 0
+      ? Math.round(Number(prev.p50Ms) * 0.6 + value * 0.4)
+      : value
+    entry.realTtfb = entry.realTtfb && typeof entry.realTtfb === 'object' ? entry.realTtfb : {}
+    entry.realTtfb[node] = {
+      p50Ms,
+      n: Math.min(10, Number(prev?.n || 0) + 1),
+      lastAt: Date.now(),
+      host,
+      url: String(url || '').slice(0, 300),
+    }
+  }
+
+  /** 把真实 2xx/403 写入 nodeAvailability；chosen 命中时同步刷新或撤销 */
+  const applyExtensionEvidence = (host, node, ev, settings) => {
+    if (!ev || !node) return false
+    const entry = state.domains[host]
+    if (!entry || !Array.isArray(entry.candidates) || !entry.candidates.includes(node)) return false
+    entry.nodeAvailability =
+      entry.nodeAvailability && typeof entry.nodeAvailability === 'object'
+        ? entry.nodeAvailability
+        : {}
+    entry.nodeAvailability[node] = mergeEvidence(entry.nodeAvailability[node], ev)
+    entry.reportRevision = (Number(entry.reportRevision) || 0) + 1
+    if (entry.chosen === node) {
+      if (ev.class === 'ok') {
+        entry.verification = entry.nodeAvailability[node]
+        entry.expiresAt = Math.min(
+          Date.now() + settings.ttlMs,
+          Number(entry.verification.expiresAt) || Date.now() + settings.ttlMs,
+        )
+        if (entry.status === 'provisional') entry.status = 'active'
+      } else if (ev.class === 'blocked') {
+        invalidateEntry(host, entry, '真实体验显示该节点被站点拒绝')
+        closeDomainConnectionsSoon(host)
+        if (entry.scope?.outbound) {
+          enqueue({ domain: host, scope: entry.scope, force: true, reason: 'extension-blocked' })
+        }
+      }
+    }
+    if (
+      entry.status === 'unavailable' &&
+      ev.class === 'ok' &&
+      entry.scope?.outbound &&
+      !runtime.inflight.has(host)
+    ) {
+      entry.retryAt = 0
+      entry.retryCount = 0
+      enqueue({ domain: host, scope: entry.scope, force: true, reason: 'extension-ok' })
+    }
+    return true
   }
 
   /** 实际体验上报：直连慢 → 暂停直连并转代理；代理慢 → 重新挑节点 */
@@ -2932,6 +3510,32 @@ export default (Plugin) => {
         state.experience[domain] && typeof state.experience[domain] === 'object'
           ? state.experience[domain]
           : {}
+      const reportId = String(payload?.reportId || '')
+      const incomingKind = payload?.reportKind === 'content' ? 'content' : 'minimal'
+      const incomingHosts =
+        (Array.isArray(payload?.resources?.hosts) ? payload.resources.hosts.length : 0) +
+        (Array.isArray(payload?.net?.hosts) ? payload.net.hosts.length : 0)
+      const duplicateReport =
+        reportId &&
+        exp.lastReportId === reportId &&
+        now - (Number(exp.lastReportAt) || 0) < 15000
+      if (duplicateReport) {
+        const previousHosts = Number(exp.lastReportHosts) || 0
+        const richer =
+          incomingHosts > previousHosts ||
+          (incomingHosts === previousHosts &&
+            incomingKind === 'content' &&
+            exp.lastReportKind !== 'content')
+        if (!richer) {
+          return { ...experienceStateFor(domain), ok: true, action: 'duplicate' }
+        }
+      }
+      if (reportId) {
+        exp.lastReportId = reportId
+        exp.lastReportAt = now
+        exp.lastReportHosts = incomingHosts
+        exp.lastReportKind = incomingKind
+      }
       const entry = state.domains[domain]
       const stateRoute =
         entry?.mode === 'direct' || entry?.chosen === DAO_DIRECT_OUTBOUND
@@ -2957,6 +3561,96 @@ export default (Plugin) => {
         Number.isFinite(resourceMaxMs) && resourceMaxMs >= 0 ? Math.round(resourceMaxMs) : null
       exp.reportCount = (Number(exp.reportCount) || 0) + 1
       exp.lastUrl = String(payload?.url || '').slice(0, 300)
+      const nav = payload?.nav && typeof payload.nav === 'object' ? payload.nav : {}
+      const netMain =
+        payload?.net?.mainFrame && typeof payload.net.mainFrame === 'object'
+          ? payload.net.mainFrame
+          : {}
+      const navStatus = Number(netMain.status) || Number(nav.status) || 0
+      const navFailed = !!(netMain.failed || nav.failed)
+      const navError = String(netMain.error || nav.error || '')
+      const navStartAt = Number(nav.startAt) || 0
+      const fromCache = !!(netMain.fromCache || nav.fromCache)
+      const fromServiceWorker = !!netMain.fromServiceWorker
+      // 没有 webRequest 主文档状态时，只有 transferSize>0 的状态才可信（避免缓存/bfcache 的 200）
+      const reliableStatus =
+        Number(netMain.status) > 0 ||
+        (Number(nav.status) > 0 && Number(nav.transferSize) > 0 && !fromCache)
+      exp.status = navStatus || 0
+      exp.failed = navFailed
+      exp.fromCache = fromCache
+      exp.fromServiceWorker = fromServiceWorker
+      if (entry) {
+        entry.origin = 'main'
+        if (settings.realPathProbe) {
+          const mainProbe = sanitizeProbeUrl(String(payload?.url || ''), domain, 'main', navStatus)
+          if (mainProbe) {
+            const changed = mainProbe !== entry.probeUrl
+            entry.probeUrl = mainProbe
+            entry.probeUrlAt = now
+            entry.probeUrlStatus = navStatus
+            if (changed) {
+              entry.probeUrlFailStreak = 0
+              entry.probeUrlInvalidAt = 0
+              entry.nextProbeAt = 0
+            }
+          }
+        }
+      }
+      const mainRoute = evidenceRouteFor(
+        domain,
+        connectionRoutes,
+        navStartAt || now - 60 * 1000,
+        now,
+      )
+      if (settings.experienceRealEvidence && mainRoute && !fromCache && !fromServiceWorker) {
+        if (navFailed && !REAL_ERROR_IGNORE_RE.test(navError)) {
+          const streak = (Number(entry?.realFailureStreak) || 0) + 1
+          if (entry) entry.realFailureStreak = streak
+          if (streak >= 2) {
+            applyExtensionEvidence(
+              domain,
+              mainRoute.chain,
+              makeEvidence('network_error', 'high', 'extension_real', 0, 'real_page_network', now),
+              settings,
+            )
+            if (entry) entry.realFailureStreak = 0
+          }
+        } else if (
+          reliableStatus &&
+          ((navStatus >= 200 && navStatus < 300) || navStatus === 304)
+        ) {
+          const applied = applyExtensionEvidence(
+            domain,
+            mainRoute.chain,
+            makeEvidence('ok', 'high', 'extension_real', navStatus, 'real_page_ok', now),
+            settings,
+          )
+          if (entry) {
+            entry.realFailureStreak = 0
+            if (applied) {
+              rememberRealTtfb(
+                entry,
+                mainRoute.chain,
+                Number(netMain.ttfbMs ?? ttfbMs),
+                domain,
+                String(payload?.url || ''),
+              )
+            }
+          }
+        } else if (reliableStatus && (navStatus === 403 || navStatus === 451)) {
+          applyExtensionEvidence(
+            domain,
+            mainRoute.chain,
+            makeEvidence('blocked', 'high', 'extension_real', navStatus, 'real_page_blocked', now),
+            settings,
+          )
+          if (entry) entry.realFailureStreak = 0
+        } else if (navStatus > 0 && entry) {
+          // 404/5xx/429/401 是站点或路径问题，不归因节点
+          entry.realFailureStreak = 0
+        }
+      }
       const slow =
         (Number.isFinite(ttfbMs) && ttfbMs >= settings.experienceSlowMs) ||
         (Number.isFinite(loadMs) && loadMs >= settings.experienceSlowMs * 3)
@@ -3001,39 +3695,155 @@ export default (Plugin) => {
         exp.proxySlowCount = 0
       }
       state.experience[domain] = exp
-      // 页面资源的按域聚合：GitHub 这类主页面快、静态资源/API 慢的情况也要处理
+      // 页面资源的按域聚合：content 的 Resource Timing 与 webRequest 的 net.hosts 合并
       let demotedHosts = 0
-      const hosts = Array.isArray(payload?.resources?.hosts) ? payload.resources.hosts.slice(0, 30) : []
-      for (const item of hosts) {
+      let onboardedInReport = 0
+      const hostMap = new Map()
+      const contentHosts = Array.isArray(payload?.resources?.hosts)
+        ? payload.resources.hosts.slice(0, 30)
+        : []
+      const netHosts = Array.isArray(payload?.net?.hosts) ? payload.net.hosts.slice(0, 30) : []
+      for (const item of contentHosts) {
         const host = normalizeHost(String(item?.host || ''))
         if (!host || host === domain || isIgnorableHost(host)) continue
-        const maxTtfb = Number(item?.maxTtfbMs)
-        const maxMs = Number(item?.maxMs)
-        const count = Number(item?.count)
-        const bytes = Number(item?.bytes)
-        const hostEntry = state.domains[host]
-        const hostRouteInfo = connectionRoutes[host]
-        const hostRoute =
-          hostRouteInfo?.route ||
-          (hostEntry?.mode === 'direct' || hostEntry?.chosen === DAO_DIRECT_OUTBOUND
-            ? 'direct'
-            : hostEntry?.chosen
-              ? 'proxy'
-              : 'unknown')
+        hostMap.set(host, { content: item })
+      }
+      for (const item of netHosts) {
+        const host = normalizeHost(String(item?.host || ''))
+        if (!host || host === domain || isIgnorableHost(host)) continue
+        const current = hostMap.get(host) || {}
+        current.net = item
+        hostMap.set(host, current)
+      }
+      for (const [host, pair] of hostMap) {
+        const contentHost = pair.content && typeof pair.content === 'object' ? pair.content : {}
+        const netHost = pair.net && typeof pair.net === 'object' ? pair.net : {}
+        const maxTtfb = Number(contentHost.maxTtfbMs) || Number(netHost.ttfbP50Ms) || 0
+        const maxMs = Number(contentHost.maxMs) || Number(netHost.durationMs) || 0
+        const count = Number(contentHost.count) || Number(netHost.requests) || 0
+        const bytes = Number(contentHost.bytes) || 0
+        const sampleUrl = String(contentHost.sampleUrl || netHost.sampleUrl || '')
+        const sampleType = String(contentHost.sampleType || netHost.sampleType || '')
+        const sampleStatus = Number(contentHost.sampleStatus) || Number(netHost.sampleStatus) || 0
+        const firstAt = Number(netHost.firstAt) || now - 60 * 1000
+        const displayRoute = actualRouteFor(host, connectionRoutes)
+        const hostRoute = displayRoute?.route || 'unknown'
         const hostExp =
           state.experience[host] && typeof state.experience[host] === 'object'
             ? state.experience[host]
             : {}
         hostExp.at = now
         hostExp.route = hostRoute
-        hostExp.actualRoute = hostRouteInfo?.route || ''
-        hostExp.actualChain = hostRouteInfo?.chain || ''
-        hostExp.actualRule = hostRouteInfo?.rule || ''
+        hostExp.actualRoute = displayRoute?.route || ''
+        hostExp.actualChain = displayRoute?.chain || ''
+        hostExp.actualRule = displayRoute?.rule || ''
+        hostExp.actualSource = displayRoute?.source || ''
         hostExp.resource = true
         hostExp.ttfbMs = Number.isFinite(maxTtfb) && maxTtfb >= 0 ? Math.round(maxTtfb) : null
         hostExp.loadMs = Number.isFinite(maxMs) && maxMs >= 0 ? Math.round(maxMs) : null
         hostExp.resourceCount = Number.isFinite(count) && count >= 0 ? count : null
         hostExp.resourceBytes = Number.isFinite(bytes) && bytes >= 0 ? bytes : null
+        hostExp.sampleUrl = sampleUrl
+        hostExp.sampleType = sampleType
+        hostExp.sampleStatus = sampleStatus
+        hostExp.webRequests = Number(netHost.requests) || 0
+        hostExp.webFailed = Number(netHost.failedNetwork) || 0
+        hostExp.webStatuses = netHost.statuses && typeof netHost.statuses === 'object' ? netHost.statuses : null
+
+        let hostEntry = state.domains[host]
+        const routeForEvidence = evidenceRouteFor(host, connectionRoutes, firstAt, now)
+        if (hostEntry) {
+          if (hostEntry.origin !== 'main') hostEntry.origin = 'resource'
+          if (settings.realPathProbe) {
+            const probe = sanitizeProbeUrl(sampleUrl, host, sampleType, sampleStatus)
+            if (probe) {
+              const changed = probe !== hostEntry.probeUrl
+              hostEntry.probeUrl = probe
+              hostEntry.probeUrlAt = now
+              hostEntry.probeUrlStatus = sampleStatus
+              if (changed) {
+                hostEntry.nextProbeAt = 0
+                hostEntry.probeUrlFailStreak = 0
+                hostEntry.probeUrlInvalidAt = 0
+                hostEntry.retryAt = 0
+                hostEntry.retryCount = 0
+              }
+              if (
+                hostEntry.origin === 'resource' &&
+                hostEntry.status !== 'active' &&
+                hostEntry.scope?.outbound &&
+                !runtime.inflight.has(host)
+              ) {
+                enqueue({
+                  domain: host,
+                  scope: hostEntry.scope,
+                  force: true,
+                  priority: 1,
+                  noFallback: true,
+                  reason: 'resource-probe',
+                })
+              }
+            }
+          }
+        } else if (
+          settings.resourceDomains &&
+          routeForEvidence &&
+          onboardedInReport < settings.resourceOnboardPerReport
+        ) {
+          onboardResourceHost(
+            host,
+            {
+              sampleUrl,
+              sampleType,
+              sampleStatus,
+              count,
+              bytes,
+              maxTtfb,
+              maxMs,
+              firstAt,
+              hostExp,
+            },
+            routeForEvidence,
+            settings,
+            now,
+          )
+          hostEntry = state.domains[host]
+          if (hostEntry?.origin === 'resource' && hostEntry.onboardedAt === now) onboardedInReport += 1
+        }
+
+        if (settings.experienceRealEvidence && routeForEvidence && hostEntry) {
+          const pinned =
+            hostEntry.chosen === routeForEvidence.chain &&
+            mappingFor(host) === 'node' &&
+            (!hostEntry.appliedAt || Number(hostEntry.appliedAt) <= firstAt)
+          const single =
+            (Number(netHost.requests) === 1 && !Number(netHost.cached)) ||
+            (!Number(netHost.requests) && sampleStatus > 0)
+          const quality = pinned ? 'pinned' : single ? 'single' : ''
+          const http =
+            netHost.statuses && typeof netHost.statuses === 'object'
+              ? netHost
+              : sampleStatus && Number(contentHost.sampleBytes) > 0
+                ? {
+                    requests: 1,
+                    cached: 0,
+                    failedNetwork: 0,
+                    statuses: { [String(sampleStatus)]: 1 },
+                  }
+                : null
+          const ev = quality ? deriveResourceConsensus(http, quality, now) : null
+          if (ev) {
+            const applied = applyExtensionEvidence(host, routeForEvidence.chain, ev, settings)
+            if (applied && hostEntry.candidates?.includes(routeForEvidence.chain)) {
+              const realMs = Number(
+                netHost.ttfbP50Ms ?? contentHost.sampleTtfbMs ?? contentHost.maxTtfbMs,
+              )
+              rememberRealTtfb(hostEntry, routeForEvidence.chain, realMs, host, sampleUrl)
+              hostExp.realTtfbMs = Number.isFinite(realMs) && realMs > 0 ? Math.round(realMs) : null
+            }
+          }
+        }
+
         const hostSlow =
           (Number.isFinite(maxTtfb) && maxTtfb >= settings.experienceSlowMs) ||
           (Number.isFinite(maxMs) && maxMs >= settings.experienceSlowMs * 3)
@@ -3252,6 +4062,13 @@ export default (Plugin) => {
     if (typeof runtime.experienceTimer?.unref === 'function') runtime.experienceTimer.unref()
   }
 
+  const markResourceProbe = (entry, settings, cooldownMs = settings.resourceProbeCooldownMs) => {
+    if (!entry || entry.origin !== 'resource') return
+    const now = Date.now()
+    entry.lastProbeAt = now
+    entry.nextProbeAt = now + (Number(cooldownMs) || 0)
+  }
+
   const computeJob = async (job) => {
     const settings = readConfig()
     const epoch = runtime.metricEpoch
@@ -3360,8 +4177,20 @@ export default (Plugin) => {
     entry = state.domains[domain]
 
     const incumbent = previous?.chosen && runtime.slots[previous.chosen] !== undefined ? previous.chosen : null
-    const testUrl = buildTestUrl(domain, scope.port)
+    let test = resolveTestUrl(domain, entry, settings, 1)
+    if (!test.url) {
+      entry.refreshing = false
+      entry.reason = '缺少真实资源 URL，等待扩展上报'
+      entry.testUrl = ''
+      entry.testUrlKind = 'missing'
+      markResourceProbe(entry, settings, 0)
+      scheduleSave()
+      log('info', `跳过 ${domain}：${entry.reason}`)
+      return
+    }
+    let testUrl = test.url
     entry.testUrl = testUrl
+    entry.testUrlKind = test.kind
 
     // 实际体验/浏览器菜单的覆盖优先于探测策略：强制直连、强制代理或体验慢暂停直连
     const directOverride = state.overrides[domain]
@@ -3439,19 +4268,97 @@ export default (Plugin) => {
           (a, b) => (healthGate.has(b) ? 1 : 0) - (healthGate.has(a) ? 1 : 0),
         )
       : candidates.slice()
+    let probeCandidates = ordered
+    if (
+      entry.origin === 'resource' &&
+      ordered.length > settings.resourceProbeCandidates
+    ) {
+      const keep = new Set()
+      if (incumbent) keep.add(incumbent)
+      for (const row of (previous?.feasible || []).slice(0, 6)) {
+        const node = typeof row === 'string' ? row : row?.node
+        if (node) keep.add(node)
+      }
+      for (const node of ordered) {
+        if (keep.size >= settings.resourceProbeCandidates) break
+        keep.add(node)
+      }
+      probeCandidates = ordered.filter((node) => keep.has(node)).slice(0, settings.resourceProbeCandidates)
+    }
 
     const evidence = { ...(previous?.nodeAvailability || {}) }
     let probeRows = []
     let latencyRows = []
     let qualityMap = new Map()
     try {
-      probeRows = await runAvailabilityProbe(ordered, testUrl, settings, evidence)
+      probeRows = await runAvailabilityProbe(
+        probeCandidates,
+        testUrl,
+        settings,
+        evidence,
+        test.kind === 'real' ? 'real_path_probe' : 'root_probe',
+      )
+      // 主文档根路径全部 400/404 时，用扩展提供的真实资源路径再测一轮
+      if (test.kind === 'root' && probeRows.length && !runtime.stopRequested) {
+        const pathProblems = probeRows.every((row) =>
+          ['probe_path_invalid', 'not_found', 'ambiguous', 'auth_required'].includes(
+            row.failureClass,
+          ),
+        )
+        if (pathProblems) {
+          const real = resolveTestUrl(domain, entry, settings, 2)
+          if (real.kind === 'real') {
+            const realRows = await runAvailabilityProbe(
+              probeCandidates,
+              real.url,
+              settings,
+              evidence,
+              'real_path_probe',
+            )
+            if (realRows.length && realRows.every((row) => row.failureClass === 'probe_path_invalid')) {
+              entry.probeUrlFailStreak = Number(entry.probeUrlFailStreak || 0) + 1
+              entry.probeUrlInvalidAt = Date.now()
+              if (entry.probeUrlFailStreak >= 2) {
+                entry.probeUrl = ''
+                entry.probeUrlAt = 0
+              }
+            }
+            const signal = realRows.some((row) =>
+              ['ok', 'blocked', 'ambiguous', 'auth_required'].includes(row.failureClass),
+            )
+            if (signal) {
+              test = real
+              testUrl = real.url
+              entry.testUrl = testUrl
+              entry.testUrlKind = 'real'
+              probeRows = realRows
+              entry.rootPathInvalidUntil = Date.now() + 24 * 60 * 60 * 1000
+            }
+          }
+        }
+      }
+      if (test.kind === 'real') {
+        if (probeRows.length && probeRows.every((row) => row.failureClass === 'probe_path_invalid')) {
+          entry.probeUrlFailStreak = Number(entry.probeUrlFailStreak || 0) + 1
+          entry.probeUrlInvalidAt = Date.now()
+          if (entry.probeUrlFailStreak >= 2) {
+            entry.probeUrl = ''
+            entry.probeUrlAt = 0
+          }
+        } else if (probeRows.some((row) => ['ok', 'blocked'].includes(row.failureClass))) {
+          entry.probeUrlFailStreak = 0
+        }
+      }
       const derived = latencyRowsFromProbe(probeRows)
       latencyRows = derived.rows
       if (derived.missing.length && !runtime.stopRequested) {
         latencyRows = latencyRows.concat(await runLatencyTests(derived.missing, testUrl, settings))
       }
-      if (settings.metric !== 'Latency' && !runtime.stopRequested) {
+      if (
+        settings.metric !== 'Latency' &&
+        !runtime.stopRequested &&
+        (entry.origin !== 'resource' || settings.resourceQualityProbe)
+      ) {
         qualityMap = await runQualityTests(
           domain,
           candidates,
@@ -3491,15 +4398,27 @@ export default (Plugin) => {
       return
     }
 
-    const mergedEvidence = pruneEvidence(evidence, candidates, Date.now())
-    const rows = mergeRows(probeRows, latencyRows, qualityMap, settings.metric)
+    // 计算期间扩展可能写入了新的 extension_real 证据：合并进来，避免被本轮快照覆盖
+    const latestEvidence = state.domains[domain]?.nodeAvailability || {}
+    const mergedEvidence = pruneEvidence(
+      mergeEvidenceMaps(latestEvidence, evidence),
+      candidates,
+      Date.now(),
+    )
+    const rows = mergeRows(probeRows, latencyRows, qualityMap, settings.metric, {
+      evidence: mergedEvidence,
+    })
     const result = computeFeasible({
       rows,
       evidence: mergedEvidence,
       candidates,
+      probeCandidates,
       metric: settings.metric,
       incumbent,
       previous: entry,
+      realTtfb: entry.realTtfb,
+      experienceWeight: settings.experienceWeight,
+      testUrlKind: test.kind,
     })
 
     entry.nodeAvailability = mergedEvidence
@@ -3520,6 +4439,26 @@ export default (Plugin) => {
     entry.lastSeenAt = Date.now()
     entry.refreshing = false
 
+    if (
+      !result.best &&
+      entry.origin === 'resource' &&
+      (result.emptyReason === 'probe-path-invalid' || result.emptyReason === 'real-path-ambiguous')
+    ) {
+      // 资源域真实路径失效或被 WAF 拒绝：保留旧映射，等下次页面加载重新采样，不按“无可行节点”撤销
+      entry.refreshing = false
+      entry.status =
+        entry.chosen && Number(entry.expiresAt) > Date.now() ? 'active' : 'stale'
+      entry.unavailableReason = ''
+      entry.reason =
+        result.emptyReason === 'probe-path-invalid'
+          ? '探测路径无效，保留旧映射并等待新的真实资源 URL'
+          : '真实路径返回 403/401，保留旧映射并等待新的真实资源 URL'
+      markResourceProbe(entry, settings, Math.min(settings.resourceProbeCooldownMs, 30 * 60 * 1000))
+      scheduleSave()
+      log('info', `保留 ${domain} 的旧映射：${entry.reason}`)
+      return
+    }
+
     if (!result.best) {
       entry.lastChosen = previous?.chosen || entry.chosen || entry.lastChosen || null
       entry.chosen = null
@@ -3533,6 +4472,7 @@ export default (Plugin) => {
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason] || '无可行节点'
       removeMapping(domain)
       clearFallbackFor(domain)
+      markResourceProbe(entry, settings, 0)
       evictDomains()
       log(
         'warn',
@@ -3552,6 +4492,7 @@ export default (Plugin) => {
       entry.reason = '选中的节点已不在当前配置中'
       removeMapping(domain)
       clearFallbackFor(domain)
+      markResourceProbe(entry, settings, 0)
       log('warn', `计算完成但节点 ${result.best.node} 已不存在，丢弃 ${domain} 的结果`)
       scheduleSave()
       return
@@ -3570,6 +4511,7 @@ export default (Plugin) => {
       entry.reason = DAO_EMPTY_REASON_TEXT[entry.unavailableReason]
       removeMapping(domain)
       clearFallbackFor(domain)
+      markResourceProbe(entry, settings, 0)
       scheduleSave()
       return
     }
@@ -3580,22 +4522,22 @@ export default (Plugin) => {
     entry.provisionalUntil = 0
     entry.provisionalAt = 0
     entry.fallbackTag = ''
-    entry.score =
-      settings.metric === 'Latency' || result.latencyFallback
-        ? null
-        : Number.isFinite(result.best.score)
-          ? result.best.score
-          : null
+    entry.score = Number.isFinite(result.best.rankScore)
+      ? result.best.rankScore
+      : Number.isFinite(result.best.score)
+        ? result.best.score
+        : null
     entry.status = 'active'
     entry.expiresAt = Math.min(Date.now() + settings.ttlMs, Number(verification.expiresAt))
     entry.unavailableReason = ''
     entry.reason =
-      (result.latencyFallback ? '无有效测速样本，已按延迟在可行节点内回退' : '') ||
+      (result.latencyFallback ? '无有效测速样本，已按证据/延迟回退到可行节点' : '') ||
       (result.kept ? '保持当前节点（挑战者优势不足）' : '') ||
       (healthFallback ? '健康探测整体失败，已回退为全量候选' : '')
     entry.failCount = 0
     entry.retryCount = 0
     applyMapping(domain, entry.chosen)
+    markResourceProbe(entry, settings)
     evictDomains()
 
     const detail =
@@ -3609,6 +4551,158 @@ export default (Plugin) => {
     scheduleSave()
   }
 
+  // ---------------------------------------------------------------------------
+  // 资源域纳管：把页面真实资源域逐步转成可计算的条目
+  // ---------------------------------------------------------------------------
+
+  const resourcePortFromUrl = (raw) => {
+    try {
+      const url = new URL(String(raw || ''))
+      if (url.port) return Number(url.port) || 443
+      return url.protocol === 'http:' ? 80 : 443
+    } catch {
+      return 443
+    }
+  }
+
+  const consumeResourceBudget = (settings, now) => {
+    const budget =
+      state.resourceBudget && typeof state.resourceBudget === 'object'
+        ? state.resourceBudget
+        : { hourStart: 0, onboarded: 0 }
+    const hourStart = Math.floor(now / 3600000) * 3600000
+    if (budget.hourStart !== hourStart) {
+      budget.hourStart = hourStart
+      budget.onboarded = 0
+    }
+    state.resourceBudget = budget
+    if (budget.onboarded >= settings.resourceOnboardPerHour) return false
+    const resourceCount = Object.values(state.domains).filter(
+      (entry) => entry?.origin === 'resource',
+    ).length
+    if (resourceCount >= settings.resourceDomainMax) return false
+    budget.onboarded += 1
+    return true
+  }
+
+  /**
+   * 只根据真实链路合成 scope；任何不确定情况都只记录 experience，不建条目。
+   * 返回新 entry 或 null。
+   */
+  const onboardResourceHost = (host, info, route, settings, now = Date.now()) => {
+    if (!settings.resourceDomains || !settings.realPathProbe) return null
+    if (!host || isIgnorableHost(host)) return null
+    if (state.domains[host]) return state.domains[host]
+    if (state.overrides[host] === 'direct') return null
+    if (!route || route.route !== 'proxy' || !route.chain) return null
+    if (!['live', 'recent'].includes(String(route.source || ''))) return null
+    if (route.network && route.network !== 'tcp' && !settings.includeUDP) return null
+    const proxies = getProxies()
+    if (!isLeafProxy(proxies[route.chain]) || runtime.slots[route.chain] === undefined) return null
+    const port = Number(route.port) || resourcePortFromUrl(info?.sampleUrl)
+    const conn = {
+      metadata: {
+        host,
+        destinationPort: port,
+        network: route.network || 'tcp',
+      },
+      chains: Array.isArray(route.chains) && route.chains.length ? route.chains : [route.chain],
+      rule: String(route.rule || ''),
+    }
+    let analysis
+    try {
+      analysis = analyzeConnection(conn)
+    } catch {
+      analysis = null
+    }
+    if (!analysis || analysis.skip || !analysis.scope || !analysis.domain) {
+      if (info?.hostExp) info.hostExp.unmanagedReason = analysis?.skip || 'resource-unmanaged'
+      return null
+    }
+    if (!analysis.candidates.includes(route.chain)) {
+      if (info?.hostExp) info.hostExp.unmanagedReason = 'resource-leaf-not-candidate'
+      return null
+    }
+    const probeUrl = sanitizeProbeUrl(
+      info?.sampleUrl,
+      host,
+      info?.sampleType,
+      info?.sampleStatus,
+    )
+    if (!probeUrl) {
+      // 没有可复测的真实资源路径时不占用预算和条目名额，等后续页面报告再试
+      if (info?.hostExp) {
+        info.hostExp.pendingOnboard = {
+          priority: 3,
+          reason: 'missing-probe-url',
+          firstAt: Number(info.firstAt) || now,
+          lastAt: now,
+        }
+      }
+      return null
+    }
+    if (!consumeResourceBudget(settings, now)) {
+      if (info?.hostExp) {
+        info.hostExp.pendingOnboard = {
+          priority: 3,
+          reason: 'budget',
+          firstAt: Number(info.firstAt) || now,
+          lastAt: now,
+        }
+      }
+      return null
+    }
+    const entry = {
+      domain: host,
+      origin: 'resource',
+      status: 'stale',
+      metric: settings.metric,
+      createdAt: now,
+      updatedAt: now,
+      lastSeenAt: now,
+      onboardedAt: now,
+      scope: analysis.scope,
+      candidates: analysis.candidates,
+      fingerprint:
+        analysis.scope.fingerprint || scopeFingerprint(analysis.scope, analysis.candidates),
+      testUrl: '',
+      testUrlKind: '',
+      probeUrl,
+      probeUrlAt: probeUrl ? now : 0,
+      probeUrlStatus: Number(info?.sampleStatus) || 0,
+      probeUrlFailStreak: 0,
+      probeUrlInvalidAt: 0,
+      rootPathInvalidUntil: 0,
+      realTtfb: {},
+      nodeAvailability: {},
+      results: [],
+      feasible: [],
+      availability: null,
+      lastChosen: null,
+      chosen: null,
+      verification: null,
+      mode: 'proxy',
+      refreshing: false,
+      retryAt: 0,
+      retryCount: 0,
+      failCount: 0,
+      unavailableReason: '',
+      reason: '资源域待计算',
+      nextProbeAt: 0,
+    }
+    state.domains[host] = entry
+    enqueue({
+      domain: host,
+      scope: entry.scope,
+      force: true,
+      priority: 1,
+      noFallback: true,
+      reason: 'resource-onboard',
+    })
+    scheduleSave()
+    log('info', `纳管资源域 ${host}（${route.chain}，${analysis.candidates.length} 个候选）`)
+    return entry
+  }
   // ---------------------------------------------------------------------------
   // 原链路分析
   // ---------------------------------------------------------------------------
@@ -4277,6 +5371,40 @@ export default (Plugin) => {
       queued++
     }
     if (queued) log('debug', `周期检查：已加入重算队列 ${queued} 个域名`)
+
+    // 资源域长尾：把因每页/每小时预算被延后的 host 继续纳管
+    if (settings.resourceDomains) {
+      let onboarded = 0
+      for (const [host, exp] of Object.entries(state.experience || {})) {
+        if (onboarded >= settings.resourceOnboardPerReport) break
+        if (!exp || typeof exp !== 'object' || !exp.resource) continue
+        if (state.domains[host]) continue
+        const route = actualRouteFor(host, {})
+        if (!route || !['live', 'recent'].includes(String(route.source || ''))) continue
+        const entry = onboardResourceHost(
+          host,
+          {
+            sampleUrl: exp.sampleUrl,
+            sampleType: exp.sampleType,
+            sampleStatus: exp.sampleStatus,
+            count: exp.resourceCount,
+            bytes: exp.resourceBytes,
+            maxTtfb: exp.ttfbMs,
+            maxMs: exp.loadMs,
+            firstAt: exp.at,
+            hostExp: exp,
+          },
+          route,
+          settings,
+          now,
+        )
+        if (entry) {
+          delete exp.pendingOnboard
+          onboarded++
+        }
+      }
+      if (onboarded) log('debug', `周期检查：继续纳管 ${onboarded} 个资源域`)
+    }
 
     // 节点健康/熔断记录只保留当前配置内节点
     for (const tag of Object.keys(state.nodeHealth)) {
@@ -5391,6 +6519,118 @@ export default (Plugin) => {
         value: '360',
         options: [],
       })
+      ensureItem({
+        id: 'ID_dbn_realevidence',
+        title: '真实体验作为可用性证据',
+        description:
+          '把扩展通过 webRequest 采集到的真实页面/资源 2xx、403、网络失败写成 extension_real 证据。只接受域名级共识，单条资源 4xx 不会写入。默认开启。',
+        key: 'ExperienceRealEvidence',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_expweight',
+        title: '真实 TTFB 评分权重（%）',
+        description:
+          '真实 TTFB 作为独立评分项的权重，默认 25，范围 0–60；0 表示关闭。真实样本只影响排序，不改变可用性判定。',
+        key: 'ExperienceWeight',
+        component: 'Input',
+        value: '25',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_realpath',
+        title: '使用真实资源路径复测',
+        description:
+          '用扩展上报的真实资源 URL 作为探测目标；资源域没有真实路径时跳过探测并保留旧映射，避免根路径 400/404 造成「无可行节点」误判。默认开启。',
+        key: 'RealPathProbe',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resourcedomains',
+        title: '纳管页面资源域',
+        description:
+          '把本页真实加载的资源域（如 CDN、图片域）逐步纳入节点选择。所有域名先记录体验，entry 创建受每小时/每页预算限制。默认开启。',
+        key: 'ResourceDomains',
+        component: 'Switch',
+        value: true,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resdomainmax',
+        title: '资源域条目上限',
+        description: '资源域 entry 的软上限，默认 300；超出后优先淘汰最久未使用的资源域，不影响主文档域名。',
+        key: 'ResourceDomainMax',
+        component: 'Input',
+        value: '300',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resonboardreport',
+        title: '单次报告最多新建资源域',
+        description: '每次页面报告最多新建几个资源域 entry，默认 6；其余先记录体验，后续报告继续纳管。',
+        key: 'ResourceOnboardPerReport',
+        component: 'Input',
+        value: '6',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resonboardhour',
+        title: '每小时最多新建资源域',
+        description: '跨页面累计的资源域 entry 创建上限，默认 40，避免一次浏览产生大量探测任务。',
+        key: 'ResourceOnboardPerHour',
+        component: 'Input',
+        value: '40',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resprobemin',
+        title: '资源域每分钟探测数',
+        description: '资源域计算任务的启动令牌桶，默认每分钟 2 个；主文档不受限。',
+        key: 'ResourceProbePerMinute',
+        component: 'Input',
+        value: '2',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resprobecand',
+        title: '资源域候选上限',
+        description: '资源域每轮最多探测多少个候选，默认 12；会优先保留健康、历史可行和当前节点。',
+        key: 'ResourceProbeCandidates',
+        component: 'Input',
+        value: '12',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resprobecool',
+        title: '资源域探测冷却（分钟）',
+        description: '资源域 active 后主动重探的冷却时间，默认 360 分钟；慢/失败/证据过期仍会触发。',
+        key: 'ResourceProbeCooldownMinutes',
+        component: 'Input',
+        value: '360',
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_resquality',
+        title: '资源域下载质量测速',
+        description: '资源域默认只做可用性探测和 TTFB 排序；开启后也会做下载质量采样，成本更高。',
+        key: 'ResourceQualityProbe',
+        component: 'Switch',
+        value: false,
+        options: [],
+      })
+      ensureItem({
+        id: 'ID_dbn_probeurlmaxage',
+        title: '真实资源 URL 有效期（天）',
+        description: '扩展上报的真实资源路径最多复用多少天，默认 7；过期后等下次页面加载重新采样。',
+        key: 'ProbeUrlMaxAgeDays',
+        component: 'Input',
+        value: '7',
+        options: [],
+      })
       const infoItem = next.configuration.find((item) => item && item.key === 'InfoNodePattern')
       if (infoItem) {
         infoItem.description =
@@ -5446,6 +6686,15 @@ export default (Plugin) => {
     lines.push(`- 最优类型：${DAO_METRIC_TEXT[entry.metric] || entry.metric}`)
     lines.push(`- 测试地址：\`${entry.testUrl || '-'}\``)
     lines.push(
+      `- 来源：${entry.origin === 'resource' ? '资源域' : entry.origin === 'main' ? '主文档' : '未标注'} · 探测方式：${
+        entry.testUrlKind === 'real'
+          ? '真实资源路径'
+          : entry.testUrlKind === 'missing'
+            ? '缺少真实资源 URL'
+            : '根路径'
+      }`,
+    )
+    lines.push(
       `- 缓存：${entry.updatedAt ? new Date(entry.updatedAt).toLocaleString() : '-'} → ${entry.expiresAt ? new Date(entry.expiresAt).toLocaleString() : '-'}`,
     )
     lines.push(
@@ -5495,9 +6744,15 @@ export default (Plugin) => {
       )
     } else {
       lines.push(
-        `- 可用性：ok ${availability.ok || 0} · blocked ${availability.blocked || 0} · ambiguous ${availability.ambiguous || 0} · auth ${availability.auth_required || 0} · 404 ${availability.not_found || 0} · 5xx ${availability.server_error || 0} · 网络 ${availability.network_error || 0} · 未知 ${availability.unknown || 0}`,
+        `- 可用性：ok ${availability.ok || 0} · blocked ${availability.blocked || 0} · ambiguous ${availability.ambiguous || 0} · auth ${availability.auth_required || 0} · 404 ${availability.not_found || 0} · 路径无效 ${availability.probe_path_invalid || 0} · 5xx ${availability.server_error || 0} · 网络 ${availability.network_error || 0} · 未知 ${availability.unknown || 0}`,
       )
       lines.push(`- 可行节点（${entry.feasible?.length || 0}）：${(entry.feasible || []).slice(0, 60).map((item) => (typeof item === 'string' ? item : item?.node)).filter(Boolean).join('、') || '-'}`)
+    }
+    const realTtfb = entry.realTtfb?.[entry.chosen]
+    if (realTtfb) {
+      lines.push(
+        `- 真实 TTFB：${realTtfb.p50Ms}ms（${realTtfb.n || 1} 次，${realTtfb.host || '-'}）`,
+      )
     }
     if (entry.score !== null && entry.score !== undefined) lines.push(`- 评分：${Number(entry.score).toFixed(2)}`)
     if (entry.reason) lines.push(`- 备注：${entry.reason}`)
@@ -5705,6 +6960,7 @@ export default (Plugin) => {
             failed: '失败',
             unavailable: '无可行节点',
             no_sample: '无可评分节点',
+            path_invalid: '探测路径无效',
             invalid: '已失效',
           }
           return map[status] || status
@@ -5720,7 +6976,7 @@ export default (Plugin) => {
               const color =
                 value === 'active' || value === 'direct'
                   ? 'green'
-                  : value === 'expired' || value === 'no_sample' || value === 'provisional'
+                  : value === 'expired' || value === 'no_sample' || value === 'path_invalid' || value === 'provisional'
                     ? 'orange'
                     : value === 'refreshing' || value === 'pending'
                       ? 'blue'
@@ -5794,9 +7050,11 @@ export default (Plugin) => {
                 ? expired
                   ? 'expired'
                   : 'direct'
-                : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
-                  ? 'no_sample'
-                  : entry.status === 'active' && expired
+                : entry.status === 'unavailable' && entry.unavailableReason === 'probe-path-invalid'
+                  ? 'path_invalid'
+                  : entry.status === 'unavailable' && entry.unavailableReason === 'no-valid-sample'
+                    ? 'no_sample'
+                    : entry.status === 'active' && expired
                     ? mapped
                       ? 'expired'
                       : 'stale'
@@ -6219,13 +7477,15 @@ export default (Plugin) => {
           const ev = entry.nodeAvailability?.[node]
           if (!node || !ev || ev.class !== 'ok' || Number(ev.expiresAt) <= now) return null
           const delay = Number(typeof item === 'string' ? 0 : item.delay)
+          const realDelay = Number(entry.realTtfb?.[node]?.p50Ms) || 0
           const speedKbps = Number(typeof item === 'string' ? 0 : item.speedKbps)
+          const effectiveDelay = Number.isFinite(delay) && delay > 0 ? delay : realDelay
           return {
             node,
             availabilityOk: true,
             sampleOk: !!(typeof item === 'object' && item.sampleOk),
-            latencyOk: Number.isFinite(delay) && delay > 0,
-            delay: Number.isFinite(delay) && delay > 0 ? delay : null,
+            latencyOk: Number.isFinite(effectiveDelay) && effectiveDelay > 0,
+            delay: Number.isFinite(effectiveDelay) && effectiveDelay > 0 ? effectiveDelay : null,
             speedKbps: Number.isFinite(speedKbps) ? speedKbps : 0,
             failureClass: 'ok',
             confidence: ev.confidence,
@@ -6254,7 +7514,12 @@ export default (Plugin) => {
         .filter(Boolean)
     }
     if (!rows.length) return null
-    const result = chooseBest(metric, rows, entry.chosen)
+    const settings = readConfig()
+    const ranked = rankRows(metric, rows, {
+      realTtfb: entry.realTtfb,
+      experienceWeight: settings.experienceWeight,
+    })
+    const result = chooseBest(metric, ranked, entry.chosen)
     if (!result.best) return null
     if (runtime.slots[result.best.node] === undefined) return null
     return result.best
@@ -6326,7 +7591,11 @@ export default (Plugin) => {
         entry.metric = metric
         entry.chosen = best.node
         entry.verification = verification
-        entry.score = Number.isFinite(best.score) ? best.score : null
+        entry.score = Number.isFinite(best.rankScore)
+          ? best.rankScore
+          : Number.isFinite(best.score)
+            ? best.score
+            : null
         entry.status = 'active'
         entry.expiresAt = Math.min(
           entry.expiresAt || Date.now() + settings.ttlMs,
@@ -6652,6 +7921,21 @@ export default (Plugin) => {
       }
       if (String(old?.ExperienceSlowMs) !== String(config?.ExperienceSlowMs)) {
         log('info', '实际体验慢阈值已修改，新的上报按新阈值判断')
+      }
+      if (
+        String(old?.ExperienceRealEvidence) !== String(config?.ExperienceRealEvidence) ||
+        String(old?.ExperienceWeight) !== String(config?.ExperienceWeight) ||
+        String(old?.RealPathProbe) !== String(config?.RealPathProbe)
+      ) {
+        let queued = 0
+        for (const [domain, entry] of Object.entries(state.domains)) {
+          if (!entry || entry.mode === 'direct' || !entry.scope?.outbound) continue
+          if (entry.refreshing || runtime.inflight.has(domain)) continue
+          if (runtime.queue.some((item) => item.domain === domain)) continue
+          enqueue({ domain, scope: entry.scope, force: true, reason: 'experience-config' })
+          queued++
+        }
+        if (queued) log('info', `真实体验配置已更新，已排队重算 ${queued} 个域名`)
       }
     } catch (error) {
       log('error', `应用插件配置失败：${error?.message || error}`)

@@ -990,6 +990,8 @@
       item.override === 'direct' ? '强制直连' : item.override === 'proxy' ? '强制代理' : '自动';
     const warnings = [];
     if (item.warning) warnings.push(item.warning);
+    if (item.reason) warnings.push(item.reason);
+    else if (item.unavailableReason) warnings.push(`插件原因：${item.unavailableReason}`);
     if (item.blockDirectUntil) {
       warnings.push(
         `直连暂停至 ${new Date(item.blockDirectUntil).toLocaleString('zh-CN', { hour12: false })}`,
@@ -1128,10 +1130,11 @@
         <span class="domain-count">${entry.count ? `${fmtCount(entry.count)} 个请求` : ''}</span>
       </div>
       <div class="domain-line nodes">
-        <span class="node-chip ${assigned.tone}" title="插件分配：${esc(assigned.text)}">分配 ${esc(assigned.text)}</span>
+        <span class="node-chip ${assigned.tone}" title="插件分配：${esc(assigned.text)}${item?.reason ? `（${esc(item.reason)}）` : ''}">分配 ${esc(assigned.text)}</span>
         <span class="node-chip ${actual.tone}" title="实际节点（${actualSource}）：${esc(actual.text)}${mismatch ? '（与分配不一致）' : ''}">实际 ${esc(actual.text)}${mismatch ? ' ⚠' : ''}</span>
       </div>
       ${meta ? `<div class="domain-meta">${esc(meta)}</div>` : ''}
+      ${item?.reason && item.status === 'unavailable' ? `<div class="domain-meta">${esc(item.reason)}</div>` : ''}
     </li>`;
   };
 

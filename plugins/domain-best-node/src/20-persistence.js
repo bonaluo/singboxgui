@@ -44,6 +44,7 @@
         archived: state.archived,
         nodeHealth: state.nodeHealth,
         nodeStats: state.nodeStats,
+        resourceBudget: state.resourceBudget,
       }
       let text = JSON.stringify(payload)
       if (text.length > DAO_MAX_STATE_BYTES) {
@@ -130,6 +131,14 @@
       scopeInvalid: !!raw.scopeInvalid,
       groupId: raw.groupId || null,
       groupLocked: !!raw.groupLocked,
+      origin: raw.origin === 'main' || raw.origin === 'resource' ? raw.origin : '',
+      probeUrl: raw.probeUrl || '',
+      probeUrlAt: Number(raw.probeUrlAt) || 0,
+      probeUrlStatus: Number(raw.probeUrlStatus) || 0,
+      probeUrlFailStreak: Number(raw.probeUrlFailStreak) || 0,
+      probeUrlInvalidAt: Number(raw.probeUrlInvalidAt) || 0,
+      rootPathInvalidUntil: Number(raw.rootPathInvalidUntil) || 0,
+      realTtfb: raw.realTtfb && typeof raw.realTtfb === 'object' ? raw.realTtfb : {},
     }
     // v1 的「最近出站组」语义已废弃，迁移后统一按规则目标出站重新计算
     entry.scope.candidateGroup = entry.scope.outbound || entry.scope.candidateGroup || ''
@@ -141,7 +150,18 @@
     return entry
   }
 
-  const ttlForEvidence = (failureClass, confidence) => {
+  const ttlForEvidence = (failureClass, confidence, source = 'root_probe') => {
+    if (source === 'extension_real') {
+      if (failureClass === 'ok') return DAO_EXTENSION_OK_TTL_MS
+      if (failureClass === 'blocked') return DAO_EXTENSION_BLOCKED_TTL_MS
+      if (failureClass === 'network_error') return DAO_EXTENSION_NETWORK_TTL_MS
+      return DAO_AMBIGUOUS_TTL_MS
+    }
+    if (source === 'real_path_probe') {
+      if (failureClass === 'ok') return DAO_AVAILABILITY_TTL_MS
+      if (failureClass === 'probe_path_invalid') return DAO_PATH_INVALID_TTL_MS
+      return DAO_AMBIGUOUS_TTL_MS
+    }
     if (failureClass === 'ok') return DAO_AVAILABILITY_TTL_MS
     if (failureClass === 'blocked') {
       return confidence === 'high' ? DAO_BLOCKED_HIGH_TTL_MS : DAO_BLOCKED_MEDIUM_TTL_MS
@@ -150,6 +170,7 @@
     if (failureClass === 'not_found') return DAO_NOT_FOUND_TTL_MS
     if (failureClass === 'server_error') return DAO_SERVER_ERROR_TTL_MS
     if (failureClass === 'network_error') return DAO_NETWORK_TTL_MS
+    if (failureClass === 'probe_path_invalid') return DAO_PATH_INVALID_TTL_MS
     return DAO_UNKNOWN_TTL_MS
   }
 
@@ -160,7 +181,7 @@
     status: Number(status) || 0,
     reason: String(reason || ''),
     at,
-    expiresAt: at + ttlForEvidence(failureClass, confidence),
+    expiresAt: at + ttlForEvidence(failureClass, confidence, source),
   })
 
   const legacyEvidenceFromRow = (row, entry, now) => {
@@ -360,6 +381,20 @@
         entry.provisionalAt = Number(entry.provisionalAt) || 0
         entry.fallbackTag = entry.fallbackTag || ''
         entry.scopeInvalid = !!entry.scopeInvalid
+        entry.origin = entry.origin === 'main' || entry.origin === 'resource' ? entry.origin : ''
+        entry.probeUrl = entry.probeUrl || ''
+        entry.probeUrlAt = Number(entry.probeUrlAt) || 0
+        entry.probeUrlStatus = Number(entry.probeUrlStatus) || 0
+        entry.probeUrlFailStreak = Number(entry.probeUrlFailStreak) || 0
+        entry.probeUrlInvalidAt = Number(entry.probeUrlInvalidAt) || 0
+        entry.rootPathInvalidUntil = Number(entry.rootPathInvalidUntil) || 0
+        const realTtfb = entry.realTtfb && typeof entry.realTtfb === 'object' ? entry.realTtfb : {}
+        for (const [node, sample] of Object.entries(realTtfb)) {
+          if (!sample || Date.now() - (Number(sample.lastAt) || 0) > DAO_REAL_TTFB_MAX_AGE_MS) {
+            delete realTtfb[node]
+          }
+        }
+        entry.realTtfb = realTtfb
         if (Array.isArray(entry.results) && entry.results.length > DAO_MAX_RESULTS) {
           entry.results = entry.results.slice(0, DAO_MAX_RESULTS)
         }
@@ -390,6 +425,11 @@
       experience[domain] = item
     }
     state.experience = experience
+    const rawBudget = raw.resourceBudget && typeof raw.resourceBudget === 'object' ? raw.resourceBudget : null
+    state.resourceBudget = {
+      hourStart: Number(rawBudget?.hourStart) || 0,
+      onboarded: Number(rawBudget?.onboarded) || 0,
+    }
     state.overrides = {}
     const rawOverrides = raw.overrides && typeof raw.overrides === 'object' ? raw.overrides : {}
     for (const [domain, mode] of Object.entries(rawOverrides)) {

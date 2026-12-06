@@ -47,6 +47,36 @@
         </div>
       </section>
 
+      <section class="card">
+        <div class="row">
+          <div class="row-text">
+            <b>采集真实请求状态（webRequest）</b>
+            <p>
+              只读观察本页请求的状态码、失败原因和首字节时间，随体验报告一起发给本机插件。
+              不读取 Cookie、请求头或响应体；只保留 host 与资源路径（不含 query/hash）。
+              关闭后仍会上报页面加载耗时，但跨域资源没有状态证据。
+            </p>
+          </div>
+          <label class="switch">
+            <input id="webRequestEnabled" type="checkbox" aria-label="采集真实请求状态" />
+            <span class="track" aria-hidden="true"></span>
+          </label>
+        </div>
+
+        <div class="row">
+          <div class="row-text">
+            <b>包含子 frame 请求</b>
+            <p>
+              默认只统计顶层页面。开启后 iframe 内的资源请求也会计入本页统计，可能包含广告或第三方组件。
+            </p>
+          </div>
+          <label class="switch">
+            <input id="includeSubframes" type="checkbox" aria-label="包含子 frame 请求" />
+            <span class="track" aria-hidden="true"></span>
+          </label>
+        </div>
+      </section>
+
       <p class="foot">提示：悬浮条上的「完整面板」会打开域名查询、路由详情与本页域名总览。</p>
 
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

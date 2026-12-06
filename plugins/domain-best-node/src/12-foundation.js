@@ -68,6 +68,70 @@
     return `${scheme}://${host}${needPort ? ':' + p : ''}/`
   }
 
+  const PROBE_AUTH_PATH_RE =
+    /(^|\/)(login|signin|signup|logout|auth|oauth|session|token|signature)(\/|$)/i
+
+  /** 校验扩展上报的真实资源 URL，避免把 query/token 路径带进插件状态 */
+  const sanitizeProbeUrl = (raw, expectedHost, sampleType = '', sampleStatus = 0) => {
+    let url
+    try {
+      url = new URL(String(raw || ''))
+    } catch {
+      return ''
+    }
+    if (!/^https?:$/.test(url.protocol)) return ''
+    if (url.username || url.password) return ''
+    if (normalizeHost(url.hostname) !== normalizeHost(expectedHost)) return ''
+    if (url.search || url.hash) return ''
+    const path = url.pathname
+    if (!path.startsWith('/') || path === '/') return ''
+    if (path.length > 512) return ''
+    let decodedPath = path
+    try {
+      decodedPath = decodeURIComponent(path)
+    } catch {}
+    const segments = decodedPath.split('/').filter(Boolean)
+    if (segments.some((segment) => segment === '.' || segment === '..')) return ''
+    if (PROBE_AUTH_PATH_RE.test(decodedPath)) return ''
+    const staticType = ['img', 'image', 'script', 'link', 'stylesheet', 'css', 'font'].includes(
+      String(sampleType || '').toLowerCase(),
+    )
+    const status = Number(sampleStatus) || 0
+    const observedOk = (status >= 200 && status < 300) || status === 304
+    if (!(staticType && observedOk)) {
+      const tokenLike = segments.some(
+        (segment) =>
+          /^[A-Za-z0-9_-]{24,}$/.test(segment) && /[0-9]/.test(segment) && /[A-Za-z]/.test(segment),
+      )
+      if (tokenLike) return ''
+    }
+    return `${url.origin}${path}`
+  }
+
+  const probeUrlFresh = (entry, settings, now = Date.now()) => {
+    if (!settings?.realPathProbe) return ''
+    if (!entry?.probeUrl) return ''
+    if (now - (Number(entry.probeUrlAt) || 0) > settings.probeUrlMaxAgeMs) return ''
+    if (Number(entry.probeUrlFailStreak) >= 2) return ''
+    return entry.probeUrl
+  }
+
+  /**
+   * 资源域只用真实资源路径；主文档根路径优先，根路径无效时第二轮再用真实路径。
+   */
+  const resolveTestUrl = (domain, entry, settings, round = 1) => {
+    const root = buildTestUrl(domain, entry?.scope?.port)
+    const probe = probeUrlFresh(entry, settings)
+    if (entry?.origin === 'resource') {
+      return probe ? { url: probe, kind: 'real' } : { url: '', kind: 'missing' }
+    }
+    if (round === 2 && probe) return { url: probe, kind: 'real' }
+    if (Number(entry?.rootPathInvalidUntil) > Date.now() && probe) {
+      return { url: probe, kind: 'real' }
+    }
+    return { url: root, kind: 'root' }
+  }
+
   const getProxies = () => Plugins.useKernelApiStore().proxies || {}
 
   const isLeafProxy = (proxy) => !!proxy && !Array.isArray(proxy.all)

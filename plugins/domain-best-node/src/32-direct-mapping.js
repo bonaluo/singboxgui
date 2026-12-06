@@ -71,7 +71,10 @@
         touched.add(Number(key))
       }
     }
-    if (!runtime.directDomains.includes(domain)) runtime.directDomains.push(domain)
+    const already = runtime.directDomains.includes(domain)
+    if (!already) runtime.directDomains.push(domain)
+    const entry = state.domains[domain]
+    if (entry && !already) entry.appliedAt = Date.now()
     if (touched.size) scheduleRuleSetWrite([...touched])
     scheduleDirectWrite()
     return true
@@ -253,16 +256,20 @@
     if (slot === undefined) return false
     clearFallbackFor(domain)
     const touched = new Set()
+    let already = false
     for (const key of Object.keys(runtime.slotDomains)) {
       const list = runtime.slotDomains[key]
       const index = list.indexOf(domain)
       if (index !== -1) {
+        if (Number(key) === slot) already = true
         list.splice(index, 1)
         touched.add(Number(key))
       }
     }
     if (!Array.isArray(runtime.slotDomains[slot])) runtime.slotDomains[slot] = []
     runtime.slotDomains[slot].push(domain)
+    const entry = state.domains[domain]
+    if (entry && !already) entry.appliedAt = Date.now()
     touched.add(slot)
     scheduleRuleSetWrite([...touched])
     return true

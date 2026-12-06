@@ -17,6 +17,7 @@
   "51-direct-result.js",
   "52-experience.js",
   "53-compute-job.js",
+  "54-resource-domains.js",
   "60-connection.js",
   "61-sweep.js",
   "70-injection-helpers.js",

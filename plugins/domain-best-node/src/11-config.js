@@ -39,6 +39,23 @@
       experiencePort: toNumber(Plugin.ExperiencePort, DAO_EXPERIENCE_DEFAULT_PORT, 1024, 65535),
       experienceSlowMs: toNumber(Plugin.ExperienceSlowMs, 800, 100, 15000),
       experienceBlockMs: toNumber(Plugin.ExperienceBlockMinutes, 360, 1, 10080) * 60 * 1000,
+      // 真实体验证据与真实资源复测
+      experienceRealEvidence: !(
+        Plugin.ExperienceRealEvidence === false || Plugin.ExperienceRealEvidence === 'false'
+      ),
+      experienceWeight: toNumber(Plugin.ExperienceWeight, 25, 0, 60) / 100,
+      realPathProbe: !(Plugin.RealPathProbe === false || Plugin.RealPathProbe === 'false'),
+      resourceDomains: !(Plugin.ResourceDomains === false || Plugin.ResourceDomains === 'false'),
+      resourceDomainMax: toNumber(Plugin.ResourceDomainMax, 300, 0, 2000),
+      resourceOnboardPerReport: toNumber(Plugin.ResourceOnboardPerReport, 6, 0, 30),
+      resourceOnboardPerHour: toNumber(Plugin.ResourceOnboardPerHour, 40, 0, 500),
+      resourceProbePerMinute: toNumber(Plugin.ResourceProbePerMinute, 2, 1, 20),
+      resourceProbeCandidates: toNumber(Plugin.ResourceProbeCandidates, 12, 1, 200),
+      resourceProbeCooldownMs:
+        toNumber(Plugin.ResourceProbeCooldownMinutes, 360, 0, 10080) * 60 * 1000,
+      resourceQualityProbe:
+        Plugin.ResourceQualityProbe === true || Plugin.ResourceQualityProbe === 'true',
+      probeUrlMaxAgeMs: toNumber(Plugin.ProbeUrlMaxAgeDays, 7, 1, 30) * 24 * 60 * 60 * 1000,
       // 可用性证据过期后，最多沿用上次选中节点多久（0 = 关闭临时映射）
       provisionalTtlMs: toNumber(Plugin.ProvisionalTTL, 1440, 0, 10080) * 60 * 1000,
       // 未算出结果时是否先路由到规则目标闭包里的 urltest 子组；旧安装缺省开启

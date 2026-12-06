@@ -52,11 +52,12 @@ node scripts/build.mjs --check
 | `40-transport.js` | 下载、HEAD、直连探测、延迟测试 |
 | `41-evidence.js` | 结果分类与证据模型 |
 | `42-probing.js` | 健康、可用性探测、质量测速与评分 |
-| `43-ranking.js` | 探测结果合并 |
-| `50-queue.js` | 可行集、任务队列与重试 |
+| `43-ranking.js` | 探测结果合并、真实 TTFB 综合评分 |
+| `50-queue.js` | 可行集、任务队列、优先级与重试 |
 | `51-direct-result.js` | 直连结果落库与降级 |
-| `52-experience.js` | 实际体验上报、本地 HTTP 服务与手动覆盖 |
-| `53-compute-job.js` | 单域名完整计算 |
+| `52-experience.js` | 实际体验上报、extension_real 证据、本地 HTTP 服务与手动覆盖 |
+| `53-compute-job.js` | 单域名完整计算、真实资源路径探测与竞态合并 |
+| `54-resource-domains.js` | 资源域纳管、scope 合成与预算 |
 | `60-connection.js` | 原链路分析与连接观察 |
 | `61-sweep.js` | 周期扫描 |
 | `70-injection-helpers.js` | 注入辅助、端口选择与缓存校验 |

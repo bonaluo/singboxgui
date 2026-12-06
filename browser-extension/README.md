@@ -23,7 +23,9 @@ Chrome 扩展的工具栏菜单和后台 Service Worker **不依赖网页是否�
 ```text
 browser-extension/
 ├─ manifest.json
-├─ background.js      # 目标发现、上报转发、/override、/page、失败域名记录
+├─ background.js      # 目标发现、上报转发、/override、/page、失败域名记录、webRequest 合并
+├─ shared.js          # 扩展共享的 host/URL/样本选择纯函数
+├─ webrequest.js      # webRequest 真实状态、失败、TTFB 与真实资源 URL 聚合
 ├─ content.js         # 页面实际加载耗时与资源域名采集
 ├─ panel.js           # 页面内完整面板（服务状态、域名查询、路由详情、本页域名）
 ├─ dock.js            # 网页边缘吸附悬浮条（快捷路由、拖动换边、完整面板入口）
@@ -69,16 +71,20 @@ const TARGETS = [
 
 ## 上报内容
 
-content script 在页面 `load` 后约 2.5 秒上报一次：
+content script 在页面 `load` 后约 2.5 秒上报一次；background 在转发前用 webRequest 聚合补充真实状态：
 
-- Navigation Timing：TTFB、DOMContentLoaded、load、transferSize；
-- 按 host 聚合的 Resource Timing：请求数、字节数、最大 TTFB、最大耗时（最多 30 个 host）。
+- Navigation Timing：TTFB、DOMContentLoaded、load、transferSize、HTTP 状态、开始时间；
+- Resource Timing：按 host 聚合的请求数、字节数、最大 TTFB、最大耗时（最多 30 个 host）；
+- 每个 host 的真实资源样本：`sampleUrl`（只保留 origin + pathname）、`sampleType`、`sampleStatus`；
+- webRequest（默认开启）：每个 host 的真实请求数、状态码分布、网络失败、缓存命中、p50/p75 TTFB；主文档失败时单独上报；
+- 同一份报告带 `schema:2` 与 `reportId`，旧插件会忽略未知字段。
 
-`plugin-domain-best-node` 会这样使用：
+`plugin-domain-best-node v2.5.0+` 会这样使用：
 
-- 直连页面 TTFB ≥ `ExperienceSlowMs`（默认 800ms）或加载耗时 ≥ 3 倍阈值 → 暂停该域名直连（`ExperienceBlockMinutes`，默认 6 小时）并转代理；
-- 子资源/API 的 host 命中阈值 → 暂停对应直连域名；
-- 代理域名连续 2 次上报慢 → 重新挑节点；
+- 真实页面/资源 2xx、403、网络失败经域名级共识写成 `extension_real` 证据；单条资源 4xx 不会写入；
+- 资源域优先用真实资源 URL 复测全部候选，解决根路径 400/404 导致的「无可行节点」假阴性；
+- 真实 TTFB 作为独立评分项参与排序（默认权重 25%）；
+- 主文档和资源域的真实慢体验仍会触发直连暂停、代理重选；
 - 浏览器界面里的手动覆盖优先于自动判定；实际连接链路与映射不一致时会提示“旧连接尚未关闭”。
 
 ## 扩展图标菜单
@@ -112,7 +118,9 @@ content script 在页面 `load` 后约 2.5 秒上报一次：
 
 - 「允许网页吸附」：关闭后任何网页都不再显示悬浮条。
 - 「吸附位置」：右侧（默认）/ 左侧，与网页上的拖动操作双向同步。
-- 设置写入 `chrome.storage.sync` 的 `dockSettings`，保存后立即应用到已打开的网页。
+- 「采集真实请求状态（webRequest）」：默认开启；关闭后仍上报页面加载耗时与资源域名，但跨域资源没有状态证据。
+- 「包含子 frame 请求」：默认关闭；开启后 iframe 内请求也会计入本页统计。
+- 吸附设置写入 `chrome.storage.sync` 的 `dockSettings`；webRequest 设置写入 `chrome.storage.local` 的 `experienceSettings`。
 - 支持浅色/暗色主题；按钮支持键盘焦点，加载动画遵循 `prefers-reduced-motion`。
 
 ## 插件接口（由各 sing-box 插件实现）
@@ -123,7 +131,7 @@ content script 在页面 `load` 后约 2.5 秒上报一次：
 |---|---|---|
 | GET | `/state?domain=<domain>` | 返回当前映射、手动覆盖、实际体验、映射状态与最近实际链路；必须带 `plugin` 字段 |
 | GET | `/page?domains=<d1>,<d2>,...` | 批量查询本页域名（最多 100 个）：插件分配节点、映射状态（node/direct/fallback/none）、实际链路与体验；v2.4.4 新增，旧插件缺失时扩展回退为逐域名 `/state` |
-| POST | `/report` | 上报 `{domain, nav:{ttfbMs,loadMs,dclMs,transferSize}, resources:{count,bytes,maxMs,hosts}}` |
+| POST | `/report` | 上报 `{schema, reportId, domain, url, nav:{ttfbMs,loadMs,dclMs,transferSize,startAt,status,failed,error}, resources:{count,bytes,maxMs,hosts:[{host,count,bytes,maxTtfbMs,maxMs,sampleUrl,sampleType,sampleStatus}]}, net:{v,collector,complete,mainFrame,hosts:[{host,requests,completed,failed,cached,failedNetwork,statuses,errors,ttfbP50Ms,ttfbP75Ms,sampleUrl,sampleType,sampleStatus}]}}`；`net` 为 v2.5.0+ 可选字段 |
 | POST | `/override` | `{domain, mode:"auto"\|"direct"\|"proxy"}` |
 
 ## 测试方法
@@ -170,11 +178,24 @@ curl -X POST "http://127.0.0.1:20125/override" \
 
 - `tabs`：读取当前标签页 URL，菜单显示当前域名并打开本页的完整面板；
 - `webNavigation`：记录主文档加载失败；
-- `storage`：保存每个标签页的失败域名与吸附设置；
+- `webRequest`：只读观察本页请求的状态码、失败与首字节时间，供插件做真实可用性证据；
+- `storage`：保存每个标签页的失败域名、吸附设置与 webRequest 采集开关；
 - `host_permissions`：采集页面耗时、访问本机插件 HTTP 服务。
+- 隐私边界：webRequest 只保留 host、资源 pathname、状态码、错误码与耗时；不读取 Cookie、请求头、请求体、页面标题，不发送 query/hash。
 
 ## 版本
 
-- Chrome 扩展：`v1.3.0`
-- 首个接入插件：`plugin-domain-best-node v2.4.4+`
-- 兼容：插件 v2.4.3 及更早版本没有 `/page`，扩展会自动回退为逐域名 `/state`（本页列表仍可用，但没有实时实际节点与映射状态）。
+- Chrome 扩展：`v1.4.0`
+- 首个接入插件：`plugin-domain-best-node v2.5.0+`
+- 兼容：插件 v2.4.3 及更早版本没有 `/page`，扩展会自动回退为逐域名 `/state`（本页列表仍可用，但没有实时实际节点与映射状态）；v2.5.0 之前没有 `net`/`sampleUrl` 字段，扩展仍按旧格式上报。
+
+## 测试与隔离约束
+
+上文的 `curl` 示例只用于手动确认接口；做扩展 E2E 时不要直接连真实的 `20125–20134` 或测速端口 `20124`。安全流程：
+
+1. 把 `browser-extension/` 复制到仓库外的临时目录；
+2. 只改临时副本 `background.js` 的 `TARGETS` 到高位端口（如 `32125`），并把 target `name` 改成测试专用名；
+3. 用 Node `http` 写一个只监听该端口的 mock，实现 `/state`、`/page`、`/report`、`/override`；
+4. 用独立 `--user-data-dir` 的 Chrome 加载临时副本，打开本地 mock 页面；
+5. 断言 mock 收到的 `/report` 含 `net.hosts[].statuses`、`sampleUrl`、`nav.status`。
+6. 纯逻辑测试：`node --test browser-extension/tests/webrequest.test.mjs`。

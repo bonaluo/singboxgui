@@ -144,6 +144,11 @@
       blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
       unavailableReason: entry?.unavailableReason || '',
       reason: entry?.reason || '',
+      origin: entry?.origin || '',
+      testUrl: entry?.testUrl || '',
+      testUrlKind: entry?.testUrlKind || '',
+      probeUrl: entry?.probeUrl || '',
+      realTtfb: entry?.realTtfb || null,
       experience: exp,
       actualRoute: exp?.actualRoute || '',
       warning: directProbeWarning(entry),
@@ -169,10 +174,111 @@
       blockDirectUntil: Number(exp?.blockDirectUntil) || 0,
       unavailableReason: entry?.unavailableReason || '',
       reason: entry?.reason || '',
+      origin: entry?.origin || '',
+      testUrl: entry?.testUrl || '',
+      testUrlKind: entry?.testUrlKind || '',
+      probeUrl: entry?.probeUrl || '',
       experience: exp,
       actual: actualRouteFor(domain, liveRoutes),
       warning: directProbeWarning(entry),
     }
+  }
+
+  const REAL_ERROR_IGNORE_RE =
+    /ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|ERR_BLOCKED_BY_RESPONSE|ERR_CACHE_|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i
+
+  /** 只接受可归因、在当前候选闭包内、时间窗匹配的真实链路；否则只展示不写证据 */
+  const evidenceRouteFor = (host, liveRoutes, windowStart, windowEnd) => {
+    if (!runtime.coreRunning || !runtime.injected) return null
+    const route = actualRouteFor(host, liveRoutes)
+    if (!route || route.route !== 'proxy' || !route.chain) return null
+    if (route.source === 'experience') return null
+    const proxies = getProxies()
+    if (!isLeafProxy(proxies[route.chain]) || runtime.slots[route.chain] === undefined) return null
+    if (isInfoNode(route.chain) || isExcludedNode(route.chain)) return null
+    const entry = state.domains[host]
+    if (entry?.scope?.outbound) {
+      try {
+        const candidates = candidateTags(entry.scope.outbound, proxies)
+        if (candidates.length && !candidates.includes(route.chain)) return null
+      } catch {
+        return null
+      }
+    }
+    const at =
+      (route.live ? Date.parse(String(route.start || '')) : Number(route.at) || 0) ||
+      Number(route.at) ||
+      0
+    const start = Number(windowStart) || 0
+    const end = Number(windowEnd) || Date.now()
+    if (at > 0) {
+      // 复用的 HTTP/2 连接可能远早于页面加载，live 只要求连接在报告结束前已存在；
+      // recent/entry 是观测时间，限制在报告窗口前 10 分钟内，避免把很久以前的归因当成本次证据
+      if (route.live) {
+        if (at > end + 5000) return null
+      } else if (at < start - 10 * 60 * 1000 || at > end + 5000) {
+        return null
+      }
+    }
+    return route
+  }
+
+  const rememberRealTtfb = (entry, node, rawMs, host, url) => {
+    const ms = Number(rawMs)
+    if (!entry || !node || !Number.isFinite(ms) || ms <= 0) return
+    const value = Math.min(30000, Math.max(1, Math.round(ms)))
+    const prev = entry.realTtfb?.[node]
+    const p50Ms = prev && Number(prev.p50Ms) > 0
+      ? Math.round(Number(prev.p50Ms) * 0.6 + value * 0.4)
+      : value
+    entry.realTtfb = entry.realTtfb && typeof entry.realTtfb === 'object' ? entry.realTtfb : {}
+    entry.realTtfb[node] = {
+      p50Ms,
+      n: Math.min(10, Number(prev?.n || 0) + 1),
+      lastAt: Date.now(),
+      host,
+      url: String(url || '').slice(0, 300),
+    }
+  }
+
+  /** 把真实 2xx/403 写入 nodeAvailability；chosen 命中时同步刷新或撤销 */
+  const applyExtensionEvidence = (host, node, ev, settings) => {
+    if (!ev || !node) return false
+    const entry = state.domains[host]
+    if (!entry || !Array.isArray(entry.candidates) || !entry.candidates.includes(node)) return false
+    entry.nodeAvailability =
+      entry.nodeAvailability && typeof entry.nodeAvailability === 'object'
+        ? entry.nodeAvailability
+        : {}
+    entry.nodeAvailability[node] = mergeEvidence(entry.nodeAvailability[node], ev)
+    entry.reportRevision = (Number(entry.reportRevision) || 0) + 1
+    if (entry.chosen === node) {
+      if (ev.class === 'ok') {
+        entry.verification = entry.nodeAvailability[node]
+        entry.expiresAt = Math.min(
+          Date.now() + settings.ttlMs,
+          Number(entry.verification.expiresAt) || Date.now() + settings.ttlMs,
+        )
+        if (entry.status === 'provisional') entry.status = 'active'
+      } else if (ev.class === 'blocked') {
+        invalidateEntry(host, entry, '真实体验显示该节点被站点拒绝')
+        closeDomainConnectionsSoon(host)
+        if (entry.scope?.outbound) {
+          enqueue({ domain: host, scope: entry.scope, force: true, reason: 'extension-blocked' })
+        }
+      }
+    }
+    if (
+      entry.status === 'unavailable' &&
+      ev.class === 'ok' &&
+      entry.scope?.outbound &&
+      !runtime.inflight.has(host)
+    ) {
+      entry.retryAt = 0
+      entry.retryCount = 0
+      enqueue({ domain: host, scope: entry.scope, force: true, reason: 'extension-ok' })
+    }
+    return true
   }
 
   /** 实际体验上报：直连慢 → 暂停直连并转代理；代理慢 → 重新挑节点 */
@@ -195,6 +301,32 @@
         state.experience[domain] && typeof state.experience[domain] === 'object'
           ? state.experience[domain]
           : {}
+      const reportId = String(payload?.reportId || '')
+      const incomingKind = payload?.reportKind === 'content' ? 'content' : 'minimal'
+      const incomingHosts =
+        (Array.isArray(payload?.resources?.hosts) ? payload.resources.hosts.length : 0) +
+        (Array.isArray(payload?.net?.hosts) ? payload.net.hosts.length : 0)
+      const duplicateReport =
+        reportId &&
+        exp.lastReportId === reportId &&
+        now - (Number(exp.lastReportAt) || 0) < 15000
+      if (duplicateReport) {
+        const previousHosts = Number(exp.lastReportHosts) || 0
+        const richer =
+          incomingHosts > previousHosts ||
+          (incomingHosts === previousHosts &&
+            incomingKind === 'content' &&
+            exp.lastReportKind !== 'content')
+        if (!richer) {
+          return { ...experienceStateFor(domain), ok: true, action: 'duplicate' }
+        }
+      }
+      if (reportId) {
+        exp.lastReportId = reportId
+        exp.lastReportAt = now
+        exp.lastReportHosts = incomingHosts
+        exp.lastReportKind = incomingKind
+      }
       const entry = state.domains[domain]
       const stateRoute =
         entry?.mode === 'direct' || entry?.chosen === DAO_DIRECT_OUTBOUND
@@ -220,6 +352,96 @@
         Number.isFinite(resourceMaxMs) && resourceMaxMs >= 0 ? Math.round(resourceMaxMs) : null
       exp.reportCount = (Number(exp.reportCount) || 0) + 1
       exp.lastUrl = String(payload?.url || '').slice(0, 300)
+      const nav = payload?.nav && typeof payload.nav === 'object' ? payload.nav : {}
+      const netMain =
+        payload?.net?.mainFrame && typeof payload.net.mainFrame === 'object'
+          ? payload.net.mainFrame
+          : {}
+      const navStatus = Number(netMain.status) || Number(nav.status) || 0
+      const navFailed = !!(netMain.failed || nav.failed)
+      const navError = String(netMain.error || nav.error || '')
+      const navStartAt = Number(nav.startAt) || 0
+      const fromCache = !!(netMain.fromCache || nav.fromCache)
+      const fromServiceWorker = !!netMain.fromServiceWorker
+      // 没有 webRequest 主文档状态时，只有 transferSize>0 的状态才可信（避免缓存/bfcache 的 200）
+      const reliableStatus =
+        Number(netMain.status) > 0 ||
+        (Number(nav.status) > 0 && Number(nav.transferSize) > 0 && !fromCache)
+      exp.status = navStatus || 0
+      exp.failed = navFailed
+      exp.fromCache = fromCache
+      exp.fromServiceWorker = fromServiceWorker
+      if (entry) {
+        entry.origin = 'main'
+        if (settings.realPathProbe) {
+          const mainProbe = sanitizeProbeUrl(String(payload?.url || ''), domain, 'main', navStatus)
+          if (mainProbe) {
+            const changed = mainProbe !== entry.probeUrl
+            entry.probeUrl = mainProbe
+            entry.probeUrlAt = now
+            entry.probeUrlStatus = navStatus
+            if (changed) {
+              entry.probeUrlFailStreak = 0
+              entry.probeUrlInvalidAt = 0
+              entry.nextProbeAt = 0
+            }
+          }
+        }
+      }
+      const mainRoute = evidenceRouteFor(
+        domain,
+        connectionRoutes,
+        navStartAt || now - 60 * 1000,
+        now,
+      )
+      if (settings.experienceRealEvidence && mainRoute && !fromCache && !fromServiceWorker) {
+        if (navFailed && !REAL_ERROR_IGNORE_RE.test(navError)) {
+          const streak = (Number(entry?.realFailureStreak) || 0) + 1
+          if (entry) entry.realFailureStreak = streak
+          if (streak >= 2) {
+            applyExtensionEvidence(
+              domain,
+              mainRoute.chain,
+              makeEvidence('network_error', 'high', 'extension_real', 0, 'real_page_network', now),
+              settings,
+            )
+            if (entry) entry.realFailureStreak = 0
+          }
+        } else if (
+          reliableStatus &&
+          ((navStatus >= 200 && navStatus < 300) || navStatus === 304)
+        ) {
+          const applied = applyExtensionEvidence(
+            domain,
+            mainRoute.chain,
+            makeEvidence('ok', 'high', 'extension_real', navStatus, 'real_page_ok', now),
+            settings,
+          )
+          if (entry) {
+            entry.realFailureStreak = 0
+            if (applied) {
+              rememberRealTtfb(
+                entry,
+                mainRoute.chain,
+                Number(netMain.ttfbMs ?? ttfbMs),
+                domain,
+                String(payload?.url || ''),
+              )
+            }
+          }
+        } else if (reliableStatus && (navStatus === 403 || navStatus === 451)) {
+          applyExtensionEvidence(
+            domain,
+            mainRoute.chain,
+            makeEvidence('blocked', 'high', 'extension_real', navStatus, 'real_page_blocked', now),
+            settings,
+          )
+          if (entry) entry.realFailureStreak = 0
+        } else if (navStatus > 0 && entry) {
+          // 404/5xx/429/401 是站点或路径问题，不归因节点
+          entry.realFailureStreak = 0
+        }
+      }
       const slow =
         (Number.isFinite(ttfbMs) && ttfbMs >= settings.experienceSlowMs) ||
         (Number.isFinite(loadMs) && loadMs >= settings.experienceSlowMs * 3)
@@ -264,39 +486,155 @@
         exp.proxySlowCount = 0
       }
       state.experience[domain] = exp
-      // 页面资源的按域聚合：GitHub 这类主页面快、静态资源/API 慢的情况也要处理
+      // 页面资源的按域聚合：content 的 Resource Timing 与 webRequest 的 net.hosts 合并
       let demotedHosts = 0
-      const hosts = Array.isArray(payload?.resources?.hosts) ? payload.resources.hosts.slice(0, 30) : []
-      for (const item of hosts) {
+      let onboardedInReport = 0
+      const hostMap = new Map()
+      const contentHosts = Array.isArray(payload?.resources?.hosts)
+        ? payload.resources.hosts.slice(0, 30)
+        : []
+      const netHosts = Array.isArray(payload?.net?.hosts) ? payload.net.hosts.slice(0, 30) : []
+      for (const item of contentHosts) {
         const host = normalizeHost(String(item?.host || ''))
         if (!host || host === domain || isIgnorableHost(host)) continue
-        const maxTtfb = Number(item?.maxTtfbMs)
-        const maxMs = Number(item?.maxMs)
-        const count = Number(item?.count)
-        const bytes = Number(item?.bytes)
-        const hostEntry = state.domains[host]
-        const hostRouteInfo = connectionRoutes[host]
-        const hostRoute =
-          hostRouteInfo?.route ||
-          (hostEntry?.mode === 'direct' || hostEntry?.chosen === DAO_DIRECT_OUTBOUND
-            ? 'direct'
-            : hostEntry?.chosen
-              ? 'proxy'
-              : 'unknown')
+        hostMap.set(host, { content: item })
+      }
+      for (const item of netHosts) {
+        const host = normalizeHost(String(item?.host || ''))
+        if (!host || host === domain || isIgnorableHost(host)) continue
+        const current = hostMap.get(host) || {}
+        current.net = item
+        hostMap.set(host, current)
+      }
+      for (const [host, pair] of hostMap) {
+        const contentHost = pair.content && typeof pair.content === 'object' ? pair.content : {}
+        const netHost = pair.net && typeof pair.net === 'object' ? pair.net : {}
+        const maxTtfb = Number(contentHost.maxTtfbMs) || Number(netHost.ttfbP50Ms) || 0
+        const maxMs = Number(contentHost.maxMs) || Number(netHost.durationMs) || 0
+        const count = Number(contentHost.count) || Number(netHost.requests) || 0
+        const bytes = Number(contentHost.bytes) || 0
+        const sampleUrl = String(contentHost.sampleUrl || netHost.sampleUrl || '')
+        const sampleType = String(contentHost.sampleType || netHost.sampleType || '')
+        const sampleStatus = Number(contentHost.sampleStatus) || Number(netHost.sampleStatus) || 0
+        const firstAt = Number(netHost.firstAt) || now - 60 * 1000
+        const displayRoute = actualRouteFor(host, connectionRoutes)
+        const hostRoute = displayRoute?.route || 'unknown'
         const hostExp =
           state.experience[host] && typeof state.experience[host] === 'object'
             ? state.experience[host]
             : {}
         hostExp.at = now
         hostExp.route = hostRoute
-        hostExp.actualRoute = hostRouteInfo?.route || ''
-        hostExp.actualChain = hostRouteInfo?.chain || ''
-        hostExp.actualRule = hostRouteInfo?.rule || ''
+        hostExp.actualRoute = displayRoute?.route || ''
+        hostExp.actualChain = displayRoute?.chain || ''
+        hostExp.actualRule = displayRoute?.rule || ''
+        hostExp.actualSource = displayRoute?.source || ''
         hostExp.resource = true
         hostExp.ttfbMs = Number.isFinite(maxTtfb) && maxTtfb >= 0 ? Math.round(maxTtfb) : null
         hostExp.loadMs = Number.isFinite(maxMs) && maxMs >= 0 ? Math.round(maxMs) : null
         hostExp.resourceCount = Number.isFinite(count) && count >= 0 ? count : null
         hostExp.resourceBytes = Number.isFinite(bytes) && bytes >= 0 ? bytes : null
+        hostExp.sampleUrl = sampleUrl
+        hostExp.sampleType = sampleType
+        hostExp.sampleStatus = sampleStatus
+        hostExp.webRequests = Number(netHost.requests) || 0
+        hostExp.webFailed = Number(netHost.failedNetwork) || 0
+        hostExp.webStatuses = netHost.statuses && typeof netHost.statuses === 'object' ? netHost.statuses : null
+
+        let hostEntry = state.domains[host]
+        const routeForEvidence = evidenceRouteFor(host, connectionRoutes, firstAt, now)
+        if (hostEntry) {
+          if (hostEntry.origin !== 'main') hostEntry.origin = 'resource'
+          if (settings.realPathProbe) {
+            const probe = sanitizeProbeUrl(sampleUrl, host, sampleType, sampleStatus)
+            if (probe) {
+              const changed = probe !== hostEntry.probeUrl
+              hostEntry.probeUrl = probe
+              hostEntry.probeUrlAt = now
+              hostEntry.probeUrlStatus = sampleStatus
+              if (changed) {
+                hostEntry.nextProbeAt = 0
+                hostEntry.probeUrlFailStreak = 0
+                hostEntry.probeUrlInvalidAt = 0
+                hostEntry.retryAt = 0
+                hostEntry.retryCount = 0
+              }
+              if (
+                hostEntry.origin === 'resource' &&
+                hostEntry.status !== 'active' &&
+                hostEntry.scope?.outbound &&
+                !runtime.inflight.has(host)
+              ) {
+                enqueue({
+                  domain: host,
+                  scope: hostEntry.scope,
+                  force: true,
+                  priority: 1,
+                  noFallback: true,
+                  reason: 'resource-probe',
+                })
+              }
+            }
+          }
+        } else if (
+          settings.resourceDomains &&
+          routeForEvidence &&
+          onboardedInReport < settings.resourceOnboardPerReport
+        ) {
+          onboardResourceHost(
+            host,
+            {
+              sampleUrl,
+              sampleType,
+              sampleStatus,
+              count,
+              bytes,
+              maxTtfb,
+              maxMs,
+              firstAt,
+              hostExp,
+            },
+            routeForEvidence,
+            settings,
+            now,
+          )
+          hostEntry = state.domains[host]
+          if (hostEntry?.origin === 'resource' && hostEntry.onboardedAt === now) onboardedInReport += 1
+        }
+
+        if (settings.experienceRealEvidence && routeForEvidence && hostEntry) {
+          const pinned =
+            hostEntry.chosen === routeForEvidence.chain &&
+            mappingFor(host) === 'node' &&
+            (!hostEntry.appliedAt || Number(hostEntry.appliedAt) <= firstAt)
+          const single =
+            (Number(netHost.requests) === 1 && !Number(netHost.cached)) ||
+            (!Number(netHost.requests) && sampleStatus > 0)
+          const quality = pinned ? 'pinned' : single ? 'single' : ''
+          const http =
+            netHost.statuses && typeof netHost.statuses === 'object'
+              ? netHost
+              : sampleStatus && Number(contentHost.sampleBytes) > 0
+                ? {
+                    requests: 1,
+                    cached: 0,
+                    failedNetwork: 0,
+                    statuses: { [String(sampleStatus)]: 1 },
+                  }
+                : null
+          const ev = quality ? deriveResourceConsensus(http, quality, now) : null
+          if (ev) {
+            const applied = applyExtensionEvidence(host, routeForEvidence.chain, ev, settings)
+            if (applied && hostEntry.candidates?.includes(routeForEvidence.chain)) {
+              const realMs = Number(
+                netHost.ttfbP50Ms ?? contentHost.sampleTtfbMs ?? contentHost.maxTtfbMs,
+              )
+              rememberRealTtfb(hostEntry, routeForEvidence.chain, realMs, host, sampleUrl)
+              hostExp.realTtfbMs = Number.isFinite(realMs) && realMs > 0 ? Math.round(realMs) : null
+            }
+          }
+        }
+
         const hostSlow =
           (Number.isFinite(maxTtfb) && maxTtfb >= settings.experienceSlowMs) ||
           (Number.isFinite(maxMs) && maxMs >= settings.experienceSlowMs * 3)
