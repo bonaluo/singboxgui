@@ -164,6 +164,40 @@ test('webRequest 聚合：状态码、TTFB、真实资源 sampleUrl', () => {
   api.reset(1)
 })
 
+test('webRequest 聚合：XMLHttpRequest（视频 m3u8）也采集', () => {
+  const { context, events } = load()
+  const api = context.DaoWebRequest
+  const main = {
+    requestId: 'main',
+    tabId: 3,
+    frameId: 0,
+    type: 'main_frame',
+    method: 'GET',
+    url: 'https://cn.pornhub.com/view_video.php?viewkey=test',
+  }
+  fire(events, 'onBeforeRequest', { ...main, timeStamp: 1000 })
+  fire(events, 'onResponseStarted', { ...main, statusCode: 200, fromCache: false, timeStamp: 1050 })
+  fire(events, 'onCompleted', { ...main, statusCode: 200, fromCache: false, timeStamp: 1200 })
+  const xhr = {
+    requestId: 'xhr1',
+    tabId: 3,
+    frameId: 0,
+    type: 'xmlhttprequest',
+    method: 'GET',
+    url: 'https://hv-h.phncdn.com/hls/abc/master.m3u8?token=secret',
+  }
+  fire(events, 'onBeforeRequest', { ...xhr, timeStamp: 1300 })
+  fire(events, 'onResponseStarted', { ...xhr, statusCode: 200, fromCache: false, timeStamp: 1350 })
+  fire(events, 'onCompleted', { ...xhr, statusCode: 200, fromCache: false, timeStamp: 1500 })
+  const payload = api.collect(3, { nav: { startAt: 1000 }, resources: { hosts: [] } })
+  const host = payload.net.hosts.find((item) => item.host === 'hv-h.phncdn.com')
+  assert.ok(host, 'XMLHttpRequest 的 host 应被采集')
+  assert.equal(host.statuses['200'], 1)
+  assert.equal(host.ttfbP50Ms, 50)
+  assert.equal(host.sampleUrl, 'https://hv-h.phncdn.com/hls/abc/master.m3u8')
+  api.reset(3)
+})
+
 test('webRequest 聚合：缓存命中不写状态/TTFB，ABORTED 忽略，网络错误计数', () => {
   const { context, events } = load()
   const api = context.DaoWebRequest

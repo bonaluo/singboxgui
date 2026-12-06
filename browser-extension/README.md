@@ -118,7 +118,7 @@ content script 在页面 `load` 后约 2.5 秒上报一次；background 在转�
 
 - 「允许网页吸附」：关闭后任何网页都不再显示悬浮条。
 - 「吸附位置」：右侧（默认）/ 左侧，与网页上的拖动操作双向同步。
-- 「采集真实请求状态（webRequest）」：默认开启；关闭后仍上报页面加载耗时与资源域名，但跨域资源没有状态证据。
+- 「采集真实请求状态（webRequest）」：默认开启，包含 XMLHttpRequest/fetch（视频 m3u8、播放器 API 等）；关闭后仍上报页面加载耗时与资源域名，但跨域资源没有状态证据。
 - 「包含子 frame 请求」：默认关闭；开启后 iframe 内请求也会计入本页统计。
 - 吸附设置写入 `chrome.storage.sync` 的 `dockSettings`；webRequest 设置写入 `chrome.storage.local` 的 `experienceSettings`。
 - 支持浅色/暗色主题；按钮支持键盘焦点，加载动画遵循 `prefers-reduced-motion`。
@@ -185,7 +185,7 @@ curl -X POST "http://127.0.0.1:20125/override" \
 
 ## 版本
 
-- Chrome 扩展：`v1.4.1`
+- Chrome 扩展：`v1.4.2`（v1.4.2 起 `webRequest` 采集包含 XMLHttpRequest/fetch）
 - 首个接入插件：`plugin-domain-best-node v2.5.0+`
 - 兼容：插件 v2.4.3 及更早版本没有 `/page`，扩展会自动回退为逐域名 `/state`（本页列表仍可用，但没有实时实际节点与映射状态）；v2.5.0 之前没有 `net`/`sampleUrl` 字段，扩展仍按旧格式上报。
 

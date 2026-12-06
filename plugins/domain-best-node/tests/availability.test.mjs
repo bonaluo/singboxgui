@@ -2357,6 +2357,33 @@ test('deriveResourceConsensus：只接受域名级共识，单条 4xx 不写证�
     )
     assert.equal(okSingle.class, 'ok')
     assert.equal(okSingle.confidence, 'medium')
+    const okConsensus = internals.deriveResourceConsensus(
+      { requests: 3, cached: 0, failedNetwork: 0, statuses: { 200: 3 } },
+      'consensus',
+    )
+    assert.equal(okConsensus.class, 'ok')
+    assert.equal(okConsensus.confidence, 'medium')
+    assert.equal(okConsensus.reason, 'real_resource_ok_consensus')
+    assert.equal(
+      internals.deriveResourceConsensus(
+        { requests: 2, cached: 0, failedNetwork: 0, statuses: { 200: 1, 403: 1 } },
+        'consensus',
+      ),
+      null,
+    )
+    assert.equal(
+      internals.deriveResourceConsensus(
+        { requests: 2, cached: 0, failedNetwork: 0, statuses: { 404: 2 } },
+        'consensus',
+      ),
+      null,
+    )
+    const blockedConsensus = internals.deriveResourceConsensus(
+      { requests: 2, cached: 0, failedNetwork: 0, statuses: { 403: 2 } },
+      'consensus',
+    )
+    assert.equal(blockedConsensus.class, 'blocked')
+    assert.equal(blockedConsensus.confidence, 'medium')
     assert.equal(
       internals.deriveResourceConsensus(
         { requests: 1, cached: 0, failedNetwork: 0, statuses: { 404: 1 } },
@@ -2613,6 +2640,88 @@ test('handleExperienceReport：资源域 onboarding 并写入单条真实 2xx �
     assert.equal(entry.nodeAvailability.A.class, 'ok')
     assert.equal(entry.nodeAvailability.A.source, 'extension_real')
     assert.equal(state.experience['i.ytimg.com'].sampleUrl, entry.probeUrl)
+  } finally {
+    globalThis.fetch = realFetch
+    closeTimers()
+  }
+})
+
+test('handleExperienceReport：多请求资源域按域名级共识写入真实证据', async () => {
+  const { internals, closeTimers } = experienceHarness()
+  const { runtime, state } = internals
+  runtime.coreRunning = true
+  runtime.injected = true
+  runtime.disposed = true // 只验证入库，不让 pump 真的探测
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/connections')) {
+      return {
+        ok: true,
+        json: async () => ({
+          connections: [
+            {
+              metadata: { host: 'hv-h.phncdn.com', destinationPort: 443, network: 'tcp' },
+              chains: ['A', '🚀 节点选择'],
+              rule: 'rule_set=geolocation-!cn.json => route(🚀 节点选择)',
+              start: new Date().toISOString(),
+            },
+          ],
+        }),
+      }
+    }
+    return { ok: true, json: async () => ({}) }
+  }
+  try {
+    const result = await internals.handleExperienceReport({
+      domain: 'cn.pornhub.com',
+      url: 'https://cn.pornhub.com/view_video.php?viewkey=test',
+      nav: { ttfbMs: 100, startAt: Date.now() - 1000, status: 200 },
+      resources: {
+        count: 3,
+        bytes: 90000,
+        maxMs: 120,
+        hosts: [
+          {
+            host: 'hv-h.phncdn.com',
+            count: 3,
+            bytes: 90000,
+            maxTtfbMs: 100,
+            maxMs: 120,
+            sampleUrl: 'https://hv-h.phncdn.com/hls/abc/master.m3u8',
+            sampleType: 'xmlhttprequest',
+            sampleStatus: 200,
+          },
+        ],
+      },
+      net: {
+        v: 1,
+        mainFrame: { status: 200, failed: false, ttfbMs: 90 },
+        hosts: [
+          {
+            host: 'hv-h.phncdn.com',
+            requests: 3,
+            completed: 3,
+            failed: 0,
+            cached: 0,
+            failedNetwork: 0,
+            statuses: { 200: 3 },
+            ttfbP50Ms: 100,
+            sampleUrl: 'https://hv-h.phncdn.com/hls/abc/master.m3u8',
+            sampleType: 'xmlhttprequest',
+            sampleStatus: 200,
+          },
+        ],
+      },
+    })
+    assert.equal(result.ok, true)
+    const entry = state.domains['hv-h.phncdn.com']
+    assert.ok(entry, '资源域应被纳管')
+    assert.equal(entry.origin, 'resource')
+    assert.equal(entry.nodeAvailability.A.class, 'ok')
+    assert.equal(entry.nodeAvailability.A.confidence, 'medium')
+    assert.equal(entry.nodeAvailability.A.source, 'extension_real')
+    assert.equal(entry.nodeAvailability.A.reason, 'real_resource_ok_consensus')
+    assert.ok(entry.realTtfb.A.p50Ms > 0)
   } finally {
     globalThis.fetch = realFetch
     closeTimers()

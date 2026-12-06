@@ -45,7 +45,7 @@
  *  - 停止/禁用时清空规则集文件，内核重启后不再保留任何插件内容。
  */
 
-const DAO_PLUGIN_VERSION = 'v2.5.1'
+const DAO_PLUGIN_VERSION = 'v2.5.2'
 const DAO_STATS_VERSION = 2
 // 直连映射的出站 tag：sing-box 内置 direct（生成配置里通常也有同名 outbound）
 const DAO_DIRECT_OUTBOUND = 'direct'
@@ -2278,6 +2278,21 @@ export default (Plugin) => {
       }
       return null
     }
+
+    // 多请求且尚未固定映射：只用同一实际链路上的域名级共识，证据记为 medium。
+    // CDN 反爬会让 real_path_probe 返回 410/412/470，此时浏览器真实 2xx 是唯一可靠证据。
+    if (quality === 'consensus') {
+      if (requests >= 2 && ok >= 2 && blocked === 0 && pathInvalid === 0 && server === 0 && network === 0) {
+        return makeEvidence('ok', 'medium', 'extension_real', 200, 'real_resource_ok_consensus', now)
+      }
+      if (requests >= 2 && blocked >= 2 && blocked === known && ok === 0) {
+        return makeEvidence('blocked', 'medium', 'extension_real', 403, 'real_resource_blocked_consensus', now)
+      }
+      if (requests >= 2 && network >= 2 && known === 0 && uncached >= network) {
+        return makeEvidence('network_error', 'medium', 'extension_real', 0, 'real_resource_network_consensus', now)
+      }
+      return null
+    }
     return null
   }
 
@@ -3836,10 +3851,11 @@ export default (Plugin) => {
             hostEntry.chosen === routeForEvidence.chain &&
             mappingFor(host) === 'node' &&
             (!hostEntry.appliedAt || Number(hostEntry.appliedAt) <= firstAt)
+          const requests = Number(netHost.requests) || 0
           const single =
-            (Number(netHost.requests) === 1 && !Number(netHost.cached)) ||
-            (!Number(netHost.requests) && sampleStatus > 0)
-          const quality = pinned ? 'pinned' : single ? 'single' : ''
+            (requests === 1 && !Number(netHost.cached)) || (!requests && sampleStatus > 0)
+          const consensus = requests >= 2
+          const quality = pinned ? 'pinned' : single ? 'single' : consensus ? 'consensus' : ''
           const http =
             netHost.statuses && typeof netHost.statuses === 'object'
               ? netHost

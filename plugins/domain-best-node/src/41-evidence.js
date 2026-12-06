@@ -236,6 +236,21 @@
       }
       return null
     }
+
+    // 多请求且尚未固定映射：只用同一实际链路上的域名级共识，证据记为 medium。
+    // CDN 反爬会让 real_path_probe 返回 410/412/470，此时浏览器真实 2xx 是唯一可靠证据。
+    if (quality === 'consensus') {
+      if (requests >= 2 && ok >= 2 && blocked === 0 && pathInvalid === 0 && server === 0 && network === 0) {
+        return makeEvidence('ok', 'medium', 'extension_real', 200, 'real_resource_ok_consensus', now)
+      }
+      if (requests >= 2 && blocked >= 2 && blocked === known && ok === 0) {
+        return makeEvidence('blocked', 'medium', 'extension_real', 403, 'real_resource_blocked_consensus', now)
+      }
+      if (requests >= 2 && network >= 2 && known === 0 && uncached >= network) {
+        return makeEvidence('network_error', 'medium', 'extension_real', 0, 'real_resource_network_consensus', now)
+      }
+      return null
+    }
     return null
   }
 

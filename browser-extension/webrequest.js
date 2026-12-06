@@ -22,6 +22,8 @@
     'image',
     'font',
     'media',
+    // fetch/XHR 的 type 是 xmlhttprequest；视频 m3u8、播放器 API 都在这一类里。
+    'xmlhttprequest',
   ])
   const ERROR_IGNORE_RE =
     /ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|ERR_BLOCKED_BY_RESPONSE|ERR_BLOCKED_BY_ORB|ERR_BLOCKED_BY_CSP|ERR_BLOCKED_BY_ADMINISTRATOR|ERR_CACHE_|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i

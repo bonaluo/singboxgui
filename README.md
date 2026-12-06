@@ -6,7 +6,7 @@
 
 | 插件 | 版本 | 说明 |
 |---|---|---|
-| [plugin-domain-best-node](plugins/domain-best-node/README.md) | v2.5.1 | 域名最优节点：按完整域名为每个站点自动选择最优出站；支持直连优先、临时映射、urltest 先行出站、真实资源路径复测、extension_real 真实证据、真实 TTFB 评分与资源域逐步纳管，以及独立 Chrome 扩展的实际体验上报/手动覆盖/本页域名总览/网页吸附悬浮条/页面内完整面板 |
+| [plugin-domain-best-node](plugins/domain-best-node/README.md) | v2.5.2 | 域名最优节点：按完整域名为每个站点自动选择最优出站；支持直连优先、临时映射、urltest 先行出站、真实资源路径复测、extension_real 真实证据、真实 TTFB 评分与资源域逐步纳管，以及独立 Chrome 扩展的实际体验上报/手动覆盖/本页域名总览/网页吸附悬浮条/页面内完整面板 |
 
 ## 自建插件源
 

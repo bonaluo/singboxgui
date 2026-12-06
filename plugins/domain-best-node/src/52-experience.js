@@ -607,10 +607,11 @@
             hostEntry.chosen === routeForEvidence.chain &&
             mappingFor(host) === 'node' &&
             (!hostEntry.appliedAt || Number(hostEntry.appliedAt) <= firstAt)
+          const requests = Number(netHost.requests) || 0
           const single =
-            (Number(netHost.requests) === 1 && !Number(netHost.cached)) ||
-            (!Number(netHost.requests) && sampleStatus > 0)
-          const quality = pinned ? 'pinned' : single ? 'single' : ''
+            (requests === 1 && !Number(netHost.cached)) || (!requests && sampleStatus > 0)
+          const consensus = requests >= 2
+          const quality = pinned ? 'pinned' : single ? 'single' : consensus ? 'consensus' : ''
           const http =
             netHost.statuses && typeof netHost.statuses === 'object'
               ? netHost
