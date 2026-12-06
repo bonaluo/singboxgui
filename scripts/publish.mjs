@@ -243,6 +243,7 @@ const main = async () => {
   if (!SKIP_BUILD) {
     node(path.join(ROOT, 'plugins/domain-best-node/scripts/build.mjs'))
     node(path.join(ROOT, 'plugins/domain-best-node/scripts/check.mjs'))
+    node('--test', path.join(ROOT, 'browser-extension/tests/webrequest.test.mjs'))
   }
   node(path.join(ROOT, 'scripts/release.mjs'))
   node(path.join(ROOT, 'scripts/release.mjs'), '--check')

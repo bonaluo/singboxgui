@@ -19,5 +19,8 @@ jobs:
       - name: Build and test plugin
         run: node plugins/domain-best-node/scripts/check.mjs
 
+      - name: Test browser extension
+        run: node --test browser-extension/tests/webrequest.test.mjs
+
       - name: Check release index
         run: node scripts/release.mjs --check

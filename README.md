@@ -91,7 +91,7 @@ singboxgui/
 
 1. 修改 `plugins/domain-best-node/src/` 下的源码分片；
 2. 运行 `node scripts/publish.mjs`：
-   - 构建产物并运行 `check.mjs`（语法、宿主加载冒烟、回归测试）；
+   - 构建产物并运行插件测试、`check.mjs`（语法、宿主加载冒烟）与扩展测试；
    - 生成 `plugins.json`（GitHub 源）与 `plugins.gitea.json`（Gitea 源），并校验两份索引；
    - 提交发布产物；
    - 推送到 Gitea `main`；
